@@ -165,7 +165,7 @@
 - 在 Pura X Max（HOP-AL00、Maleoon 935、OpenHarmony 7.0.0.130）运行 iOS 27.3 时，指南针显示表盘后四次出现同一 `NSInvalidArgumentException`。`HMGeoTicket` 只有 `submitWithHandler:queue:networkActivity:`，缺少指南针请求的 `submitWithHandler:networkActivity:queue:`。
 - 为这两个选择器复用 `TicketSubmitQueue3`。首参都是回调，沿用现有同步交付方式，未增加异步排队、网络访问或权限。
 - 在 macOS 的 Objective-C 运行时对照方法注册，模拟来宾符号接口和回调接收端。上游缺少该方法，修复后两种顺序的处理函数各接收一次正确的回调。独立 `hmruntime` 构建通过。
-- 同一生产源码的本机集成包验证：指南针冷启动后收到 `GEOMapItem` 回调；切到计算器再返回，超过一分钟仍是原进程且表盘可见。保留本机其他适配，未验证磁力计、航向精度或队列调度语义。
+- 同一生产源码的本机集成包验证：指南针冷启动后收到 `GEOMapItem` 回调；切到计算器再返回，原进程和表盘可见。另发现请求位置时重复通知授权会让指南针委托反复启动更新，因此 startUpdatingLocation 和 requestLocation 只交付位置、不重发授权回调。修正后同一真机路径的回调从数千次循环降为个位数。未验证磁力计或航向精度。
 
 ### 2026-12-25 PR #21 Shared-`__TEXT` 真机实测（`MRT-AL10` / iPhone Duo iOS 27.3 `24C69` / `v1001431`）：`launchd` 完整启动并拉起子进程（`VmSize 431GB → 67GB`、`PSS 58MB`），定位 `libobjc` / `libswiftCore` 指针同一性边界
 
