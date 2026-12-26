@@ -1047,6 +1047,80 @@ fn seed_control_center(var_dir: &Path) {
 /// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
 /// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
 /// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
+// Apple account sign-in daemons. They are only re-enabled on an existing VM when
+// both the AOT target entry and the on-disk Mach-O are present, matching VPM's
+// ResolveSpawnTargetLocked gate so launchd never spawns unresolvable jobs.
+const APPLE_ACCOUNT_DAEMON_TARGETS: &[(&str, &str)] = &[
+    ("com.apple.akd", "/System/Library/PrivateFrameworks/AuthKit.framework/akd"),
+    ("com.apple.appleaccountd", "/usr/libexec/appleaccountd"),
+    ("com.apple.appleidsetupd", "/usr/libexec/appleidsetupd"),
+];
+
+fn heal_apple_account_launchd_jobs(ios_root: &Path, var_dir: &Path) {
+    let manifest_path = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
+    let Ok(manifest_raw) = std::fs::read_to_string(&manifest_path) else { return; };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_raw) else { return; };
+    let mut ready: Vec<(&str, &str)> = Vec::new();
+    for (label, guest) in APPLE_ACCOUNT_DAEMON_TARGETS {
+        let in_manifest = manifest.get("targets").and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|t| t.get("guestPath").and_then(|p| p.as_str()) == Some(*guest)))
+            .unwrap_or(false);
+        if !in_manifest { continue; }
+        let rel = guest.trim_start_matches('/');
+        let on_disk = ios_root.join(rel).is_file()
+            || ios_root.join("System/Cryptexes/OS").join(rel).is_file();
+        if on_disk { ready.push((*label, guest)); }
+    }
+    if ready.is_empty() { return; }
+
+    let disabled_plist = var_dir.join("db/com.apple.xpc.launchd/disabled.plist");
+    if let Ok(plist::Value::Dictionary(mut d)) = plist::Value::from_file(&disabled_plist) {
+        let mut changed = false;
+        for (label, _) in &ready {
+            if d.remove(*label).is_some() { changed = true; }
+        }
+        if changed { let _ = plist::Value::Dictionary(d).to_file_xml(&disabled_plist); }
+    }
+
+    let xpc_dir = ios_root.join("System/Library/xpc");
+    let cur_path = xpc_dir.join("launchd.plist");
+    let Ok(plist::Value::Dictionary(mut cur_root)) = plist::Value::from_file(&cur_path) else { return; };
+    let mut cur_ld = cur_root.get("LaunchDaemons").and_then(|v| v.as_dictionary())
+        .cloned().unwrap_or_default();
+    let orig_ld = plist::Value::from_file(xpc_dir.join("launchd.plist.orig")).ok()
+        .and_then(plist::Value::into_dictionary)
+        .and_then(|mut r| r.remove("LaunchDaemons").and_then(plist::Value::into_dictionary))
+        .unwrap_or_default();
+
+    let mut changed = false;
+    for (label, _) in &ready {
+        let already = cur_ld.values().any(|j| j.as_dictionary()
+            .and_then(|d| d.get("Label")).and_then(|l| l.as_string()) == Some(*label));
+        if already { continue; }
+        let found_in_orig = orig_ld.iter().find(|(_, v)| v.as_dictionary()
+            .and_then(|d| d.get("Label")).and_then(|l| l.as_string()) == Some(*label));
+        if let Some((k, job)) = found_in_orig {
+            if let Some(mut jd) = job.as_dictionary().cloned() {
+                jd.remove("Disabled");
+                cur_ld.insert(k.clone(), plist::Value::Dictionary(jd));
+                changed = true;
+                continue;
+            }
+        }
+        let leaf = format!("{}.plist", label);
+        let lp = ios_root.join("System/Library/LaunchDaemons").join(&leaf);
+        if let Ok(plist::Value::Dictionary(mut jd)) = plist::Value::from_file(&lp) {
+            jd.remove("Disabled");
+            cur_ld.insert(format!("/System/Library/LaunchDaemons/{leaf}"), plist::Value::Dictionary(jd));
+            changed = true;
+        }
+    }
+    if changed {
+        cur_root.insert("LaunchDaemons".into(), plist::Value::Dictionary(cur_ld));
+        let _ = plist::Value::Dictionary(cur_root).to_file_binary(&cur_path);
+    }
+}
+
 pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let var_dir = ios_root.join("private/var");
     crate::darwin::sysctl::load_identity_from_ios_root(ios_root);
@@ -1658,6 +1732,8 @@ systemusers:*:299:mobile\n",
             }
         }
     }
+
+    heal_apple_account_launchd_jobs(ios_root, &var_dir);
 
     // 7b. Disable iOS built-in AssistiveTouch when it was previously auto-seeded
     // by Harmonios (`AssistiveTouchEnabledByiTunes == true`). Harmonios now
@@ -2293,6 +2369,71 @@ fn repair_missing_loctable_lproj_dirs(ios_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heal_apple_account_restores_only_compiled_targets() {
+        let root = std::env::temp_dir().join(format!("hm_vpm_seed_acct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let xpc = root.join("System/Library/xpc");
+        let caches = root.join("System/Library/Caches/harmonios");
+        let launchdb = root.join("private/var/db/com.apple.xpc.launchd");
+        std::fs::create_dir_all(&xpc).unwrap();
+        std::fs::create_dir_all(&caches).unwrap();
+        std::fs::create_dir_all(&launchdb).unwrap();
+        std::fs::create_dir_all(root.join("usr/libexec")).unwrap();
+        std::fs::write(root.join("usr/libexec/appleaccountd"), b"macho").unwrap();
+        std::fs::write(caches.join("ios-system-targets.json"), r#"{"targets":[{"guestPath":"/usr/libexec/appleaccountd","soname":"libhm_sys_appleaccountd.so","elfBytes":100}]}"#).unwrap();
+
+        let mut orig_ld = plist::Dictionary::new();
+        let mut cur_ld = plist::Dictionary::new();
+        let mut dis = plist::Dictionary::new();
+        for (label, _) in APPLE_ACCOUNT_DAEMON_TARGETS {
+            let mut jd = plist::Dictionary::new();
+            jd.insert("Label".into(), label.to_string().into());
+            orig_ld.insert(format!("/System/Library/LaunchDaemons/{label}.plist"), plist::Value::Dictionary(jd));
+            dis.insert(label.to_string(), plist::Value::Boolean(true));
+        }
+        cur_ld.insert("other".into(), plist::Value::Dictionary({
+            let mut d = plist::Dictionary::new(); d.insert("Label".into(), "com.apple.other".to_string().into()); d
+        }));
+        let mut root_dict = plist::Dictionary::new();
+        root_dict.insert("LaunchDaemons".into(), plist::Value::Dictionary(cur_ld));
+        plist::Value::Dictionary(root_dict).to_file_binary(xpc.join("launchd.plist")).unwrap();
+        let mut orig_root = plist::Dictionary::new();
+        orig_root.insert("LaunchDaemons".into(), plist::Value::Dictionary(orig_ld));
+        plist::Value::Dictionary(orig_root).to_file_binary(xpc.join("launchd.plist.orig")).unwrap();
+        plist::Value::Dictionary(dis).to_file_xml(launchdb.join("disabled.plist")).unwrap();
+
+        let var_dir = root.join("private/var");
+        heal_apple_account_launchd_jobs(&root, &var_dir);
+        let after1 = std::fs::read(xpc.join("launchd.plist")).unwrap();
+        heal_apple_account_launchd_jobs(&root, &var_dir);
+        assert_eq!(after1, std::fs::read(xpc.join("launchd.plist")).unwrap(), "idempotent");
+
+        let cur = plist::Value::from_file(xpc.join("launchd.plist")).unwrap();
+        let labels: Vec<String> = cur.as_dictionary().unwrap().get("LaunchDaemons").unwrap().as_dictionary().unwrap().values()
+            .filter_map(|v| v.as_dictionary().and_then(|d| d.get("Label")).and_then(|l| l.as_string()).map(str::to_string)).collect();
+        assert!(labels.contains(&"com.apple.appleaccountd".to_string()));
+        assert!(!labels.contains(&"com.apple.akd".to_string()));
+        assert!(!labels.contains(&"com.apple.appleidsetupd".to_string()));
+        let dis_after = plist::Value::from_file(launchdb.join("disabled.plist")).unwrap();
+        let dd = dis_after.as_dictionary().unwrap();
+        assert!(dd.get("com.apple.appleaccountd").is_none());
+        assert_eq!(dd.get("com.apple.akd").and_then(|v| v.as_boolean()), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heal_apple_account_noop_without_manifest() {
+        let root = std::env::temp_dir().join(format!("hm_vpm_seed_acct_none_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("System/Library/xpc")).unwrap();
+        std::fs::write(root.join("System/Library/xpc/launchd.plist"), b"sentinel").unwrap();
+        heal_apple_account_launchd_jobs(&root, &root.join("private/var"));
+        assert_eq!(std::fs::read(root.join("System/Library/xpc/launchd.plist")).unwrap(), b"sentinel");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn streaming_csstore_scanner_matches_across_chunk_boundary_and_case() {
