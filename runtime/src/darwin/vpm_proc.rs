@@ -4473,6 +4473,10 @@ mod tests {
         let make_job = |label: &str, prog: &str| {
             let mut d = plist::Dictionary::new();
             d.insert("Label".into(), plist::Value::String(label.into()));
+            if label.starts_with("com.apple.nanoregistry") {
+                d.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+                d.insert("KeepAlive".into(), plist::Value::Boolean(true));
+            }
             d.insert(
                 "ProgramArguments".into(),
                 plist::Value::Array(vec![plist::Value::String(prog.into())]),
@@ -4529,10 +4533,9 @@ mod tests {
             .unwrap();
 
         let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
-        // Without PlugInKitDaemon on disk, pkd and pointeruid are pruned while
-        // dasd + nanoregistryd + nanoregistrylaunchd stay enabled on-demand.
+        // The default profile replaces dasd. Only pkd and pointeruid depend on pkd_fw.
         let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 3);
 
         let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
             .unwrap()
@@ -4541,17 +4544,22 @@ mod tests {
         let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
         assert!(!lds.contains_key("com.apple.PointerUI.pointeruid"));
         assert!(!lds.contains_key("com.apple.pluginkit.pkd"));
+        assert!(!lds.contains_key("com.apple.dasd"));
         for label in [
             "com.apple.securityd",
             "com.apple.mobileactivationd",
             "com.apple.managedconfiguration.profiled",
-            "com.apple.dasd",
+        ] {
+            let job = lds.get(label).expect(label).as_dictionary().unwrap();
+            assert_eq!(job.get("RunAtLoad").and_then(plist::Value::as_boolean), Some(true));
+        }
+        for label in [
             "com.apple.nanoregistryd",
             "com.apple.nanoregistrylaunchd",
         ] {
             let job = lds.get(label).expect(label).as_dictionary().unwrap();
             assert!(
-                !job.contains_key("RunAtLoad"),
+                !job.contains_key("RunAtLoad") && !job.contains_key("KeepAlive"),
                 "{label} stays on-demand so early boot stays uncontended"
             );
         }
@@ -4562,7 +4570,7 @@ mod tests {
         std::fs::create_dir_all(&pkd_fw).unwrap();
         std::fs::write(pkd_fw.join("PlugInKitDaemon"), b"\xcf\xfa\xed\xfe").unwrap();
         let removed2 = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
-        assert_eq!(removed2, 1);
+        assert_eq!(removed2, 2);
         let pruned2 = plist::Value::from_file(xpc_dir.join("launchd.plist"))
             .unwrap()
             .into_dictionary()

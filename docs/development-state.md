@@ -1,3 +1,9 @@
+### 2026-12-28 NanoRegistry 按需启动与 Apple 账户密码页验证
+
+- iOS 客体默认保留已编译的 `nanoregistryd` 和 `nanoregistrylaunchd`，供 `launchd` 按需拉起。此前同步查询会进入 `Parked` 占位服务。显式设置 `HM_NATIVE_NANOREGISTRY=1` 仍可启用占位路径。
+- Pura X Max（HOP-AL00，HarmonyOS 7.0.0.130）上的联调版本同时包含 Apple 账户守护进程和后台网络桥改动。提交账户标识后，界面从持续转圈推进到密码输入页。已确认两个进程在运行，未单独验证本补丁能完成登录。
+- 尚未验证密码提交、双重认证及第三方应用回跳。
+
 ### 2026-12-27 `v1001574` `iPhone Duo` GPU 3D 外壳与 Xcode DeviceHub 级折展动画实机验证
 
 - **改动**：

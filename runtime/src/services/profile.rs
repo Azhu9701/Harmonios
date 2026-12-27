@@ -210,7 +210,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "nanoregistry",
         tier: 2,
         env_var: "HM_NATIVE_NANOREGISTRY",
-        default_enabled: true,
+        // Both phone and watch clients issue synchronous device registry queries.
+        // A parked endpoint cannot supply the registry snapshot or its completion.
+        // Keep the compiled jobs available on demand, even with no paired devices.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.nano.nanoregistry.paireddeviceregistry",
         mach_services: &[
@@ -318,16 +321,10 @@ pub fn legacy_tier1_override() -> bool {
 }
 
 /// Evaluate whether a given `NativeServiceSpec` is currently enabled.
-/// Priority: explicit `HM_NATIVE_<ID>` env var > watchOS guard > legacy tier1 override (for tier 1) > `default_enabled`.
+/// Priority: explicit `HM_NATIVE_<ID>` env var > legacy tier1 override (for tier 1) > `default_enabled`.
 pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
     if let Ok(val) = std::env::var(spec.env_var) {
         return !matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE");
-    }
-    // On watchOS, Carousel (BulletinDistributorGizmo -> NanoRegistry) blocks its
-    // main thread synchronously on `com.apple.nano.nanoregistry.paireddeviceregistry`,
-    // so `nanoregistryd` must run natively on watchOS while remaining parked on iOS.
-    if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
-        return false;
     }
     if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
         return true;
@@ -379,6 +376,19 @@ mod tests {
         );
         assert!(is_launchd_label_replaced("com.apple.timed"));
         assert!(!is_launchd_label_replaced("com.apple.SpringBoard"));
+    }
+
+    #[test]
+    fn nanoregistry_uses_guest_for_synchronous_registry_queries() {
+        for name in [
+            "com.apple.nano.nanoregistry.paireddeviceregistry",
+            "com.apple.nano.nanoregistry.nanoregistrylaunchd",
+        ] {
+            assert_eq!(resolve_mach_service(name), None, "unexpected interception of {name}");
+        }
+        for label in ["com.apple.nanoregistryd", "com.apple.nanoregistrylaunchd"] {
+            assert!(!is_launchd_label_replaced(label), "removed {label}");
+        }
     }
 
     #[test]
