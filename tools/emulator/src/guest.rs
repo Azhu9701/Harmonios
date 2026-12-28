@@ -447,6 +447,20 @@ fn run_dyld_inner(
     }
     signals::register_region(app_base, app_base + span, true);
 
+    crate::metal_bridge::init_for_process(cache, backend.pid(), guest_exe_path);
+    if crate::metal_bridge::should_register_metal(guest_exe_path) {
+        let main_pc = parsed
+            .entry_vm_address
+            .map(|vm| app_base + (vm - pref))
+            .or_else(|| parsed.entry_file_offset.map(|off| app_base + off))
+            .unwrap_or(0);
+        if main_pc != 0 {
+            if let Err(e) = crate::metal_bridge::install_main_entry_hook(main_pc) {
+                eprintln!("[metal_bridge] install_main_entry_hook({guest_exe_path}) failed: {e}");
+            }
+        }
+    }
+
     let stack = GuestStack::new(GUEST_STACK_SIZE)?;
     let stack_start = stack.top - GUEST_STACK_SIZE as u64;
     let c_exe = CString::new(guest_exe_path).map_err(|e| e.to_string())?;
@@ -589,7 +603,11 @@ fn run_dyld_inner(
     };
     recover::set_armed(false);
     let elapsed = started.elapsed();
-    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() && returned.is_none() {
+    if returned.is_none()
+        && (std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+            || signals::stop() != Stop::None
+            || guest_exe_path.contains("SpringBoard"))
+    {
         let stop_pc = signals::stop_pc();
         eprintln!(
             "[guest] main_unwound pid={} exec={guest_exe_path} stop={} pc={stop_pc:#x} (cache+{:#x}) traps={}",
@@ -842,8 +860,8 @@ fn spawn_workqueue_workers(
     let count: u32 = std::env::var("HM_WQ_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4)
-        .clamp(1, 8);
+        .unwrap_or(16)
+        .clamp(1, 24);
     for slot in 0..count {
         let stop = stop.clone();
         let _anon_mutex = anon_mutex.clone();

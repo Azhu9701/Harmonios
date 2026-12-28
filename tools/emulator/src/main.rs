@@ -74,6 +74,7 @@ fn main() -> ExitCode {
                 }
             }),
             "--ipc-dir" => value("--ipc-dir").map(|v| options.ipc_dir = Some(PathBuf::from(v))),
+            "--vpm-worker" => value("--vpm-worker").map(|v| options.vpm_worker = Some(v)),
             "--timeout-ms" => value("--timeout-ms").and_then(|v| {
                 v.parse()
                     .map(|n| options.timeout_ms = n)
@@ -119,6 +120,8 @@ fn main() -> ExitCode {
     }
     let res = if let Some(out_path) = &options.dump_preview {
         dump_preview(out_path, options.mode)
+    } else if let Some(worker) = options.vpm_worker.clone() {
+        run_vpm_worker(&worker, &options)
     } else if options.inproc {
         run_inproc(&options)
     } else if options.vpm {
@@ -149,6 +152,7 @@ fn main() -> ExitCode {
 struct Options {
     mode: ExecutionMode,
     vpm: bool,
+    vpm_worker: Option<String>,
     inproc: bool,
     ipc_dir: Option<PathBuf>,
     timeout_ms: u64,
@@ -170,6 +174,7 @@ impl Default for Options {
         Self {
             mode: ExecutionMode::SingleProcess,
             vpm: false,
+            vpm_worker: None,
             inproc: false,
             ipc_dir: None,
             timeout_ms: 60_000,
@@ -407,11 +412,13 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
     let _ = std::fs::create_dir_all(&ipc_dir);
+    let _ = std::fs::remove_dir_all(ipc_dir.join("mem_entries"));
     let surfaces_dir = ipc_dir.join("surfaces");
     let _ = std::fs::create_dir_all(&surfaces_dir);
     harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
     if let Some(writable_root) = options.rootfs.first() {
         harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+        seed_mobileactivation_data_ark(writable_root);
     }
     let sys_root = options
         .rootfs
@@ -426,13 +433,15 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
         harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
             Some(root),
-            1272,
-            2860,
-            460,
-            120,
+            pw,
+            ph,
+            ppi,
+            60,
         );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
     }
 
     eprintln!(
@@ -642,12 +651,14 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
     let _ = std::fs::create_dir_all(&ipc_dir);
+    let _ = std::fs::remove_dir_all(ipc_dir.join("mem_entries"));
     let surfaces_dir = ipc_dir.join("surfaces");
     let _ = std::fs::create_dir_all(&surfaces_dir);
     let hub_sock = ipc_dir.join("hub.sock");
     let _ = std::fs::remove_file(&hub_sock);
     if let Some(writable_root) = options.rootfs.first() {
         harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+        seed_mobileactivation_data_ark(writable_root);
     }
     let sys_root = options
         .rootfs
@@ -662,13 +673,15 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
         harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
             Some(root),
-            1272,
-            2860,
-            460,
-            120,
+            pw,
+            ph,
+            ppi,
+            60,
         );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
     }
 
     eprintln!(
@@ -696,6 +709,66 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         }
         None
     };
+    if let Some(var_root) = options.rootfs.first() {
+        let xpc_dir = var_root.join("System/Library/xpc");
+        let dst_plist = xpc_dir.join("launchd.plist");
+        if let Some(src_plist) = options
+            .rootfs
+            .iter()
+            .skip(1)
+            .map(|r| r.join("System/Library/xpc/launchd.plist"))
+            .find(|p| p.is_file())
+        {
+            let _ = std::fs::create_dir_all(&xpc_dir);
+            let _ = std::fs::copy(&src_plist, &dst_plist);
+        }
+        let caches_dir = var_root.join("System/Library/Caches/harmonios");
+        let _ = std::fs::create_dir_all(&caches_dir);
+        let targets_json = serde_json::json!({
+            "targets": [
+                {"guestPath": "/sbin/launchd"},
+                {"guestPath": "/usr/libexec/xpcproxy"},
+                {"guestPath": "/usr/libexec/diagnosticd"},
+                {"guestPath": "/usr/sbin/notifyd"},
+                {"guestPath": "/usr/sbin/cfprefsd"},
+                {"guestPath": "/usr/sbin/distnoted"},
+                {"guestPath": "/usr/libexec/keybagd"},
+                {"guestPath": "/usr/libexec/usermanagerd"},
+                {"guestPath": "/usr/libexec/containermanagerd"},
+                {"guestPath": "/usr/libexec/runningboardd"},
+                {"guestPath": "/System/Library/CoreServices/coreservicesd"},
+                {"guestPath": "/usr/libexec/lsd"},
+                {"guestPath": "/usr/libexec/installd"},
+                {"guestPath": "/usr/libexec/configd"},
+                {"guestPath": "/usr/libexec/securityd"},
+                {"guestPath": "/usr/libexec/pkd"},
+                {"guestPath": "/usr/libexec/nehelper"},
+                {"guestPath": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd"},
+                {"guestPath": "/System/Library/CoreServices/iconservicesagent"},
+                {"guestPath": "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd"},
+                {"guestPath": "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd"},
+                {"guestPath": "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd"},
+                {"guestPath": "/usr/libexec/profiled"},
+                {"guestPath": "/usr/libexec/MobileGestaltHelper"},
+                {"guestPath": "/usr/libexec/mobileactivationd"},
+                {"guestPath": "/usr/libexec/splashboardd"},
+                {"guestPath": "/usr/libexec/backboardd"},
+                {"guestPath": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"},
+            ]
+        });
+        let _ = std::fs::write(
+            caches_dir.join("ios-system-targets.json"),
+            targets_json.to_string(),
+        );
+        if let Ok(c_root) = std::ffi::CString::new(var_root.to_string_lossy().as_bytes()) {
+            let pruned = unsafe {
+                harmonios_runtime::darwin::vpm_proc::hm_vpm_prune_uncompiled_launchd_jobs(
+                    c_root.as_ptr(),
+                )
+            };
+            eprintln!("[vpm] pruned {pruned} uncompiled launchd jobs in {}", var_root.display());
+        }
+    }
     let specs: &[(&str, &str, u32, Option<&str>)] = &[
         ("launchd", "/sbin/launchd", 1u32, None),
         ("logd", "/usr/libexec/logd", 17u32, Some("com.apple.logd")),
@@ -766,6 +839,12 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.mobile.keybagd.exec"),
         ),
         (
+            "usermanagerd-init",
+            "/usr/libexec/usermanagerd",
+            909u32,
+            Some("com.apple.mobile.usermanagerd.init"),
+        ),
+        (
             "usermanagerd",
             "/usr/libexec/usermanagerd",
             13u32,
@@ -790,6 +869,18 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.containermanagerd.exec"),
         ),
         (
+            "containermanagerd-system",
+            "/usr/libexec/containermanagerd_system",
+            910u32,
+            Some("com.apple.containermanagerd.system"),
+        ),
+        (
+            "containermanagerd-system-exec",
+            "/usr/libexec/containermanagerd_system",
+            911u32,
+            Some("com.apple.containermanagerd.system.exec"),
+        ),
+        (
             "runningboardd",
             "/usr/libexec/runningboardd",
             5u32,
@@ -800,6 +891,18 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             "/usr/libexec/runningboardd",
             6u32,
             Some("com.apple.runningboardd.exec"),
+        ),
+        (
+            "coreservicesd",
+            "/System/Library/CoreServices/coreservicesd",
+            912u32,
+            Some("com.apple.coreservicesd"),
+        ),
+        (
+            "coreservicesd-exec",
+            "/System/Library/CoreServices/coreservicesd",
+            913u32,
+            Some("com.apple.coreservicesd.exec"),
         ),
         ("lsd", "/usr/libexec/lsd", 7u32, Some("com.apple.lsd")),
         (
@@ -819,6 +922,162 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             "/usr/libexec/installd",
             10u32,
             Some("com.apple.mobile.installd.exec"),
+        ),
+        (
+            "configd",
+            "/usr/libexec/configd",
+            901u32,
+            Some("com.apple.configd"),
+        ),
+        (
+            "configd-exec",
+            "/usr/libexec/configd",
+            902u32,
+            Some("com.apple.configd.exec"),
+        ),
+        (
+            "securityd",
+            "/usr/libexec/securityd",
+            903u32,
+            Some("com.apple.securityd"),
+        ),
+        (
+            "securityd-exec",
+            "/usr/libexec/securityd",
+            904u32,
+            Some("com.apple.securityd.exec"),
+        ),
+        (
+            "pkd",
+            "/usr/libexec/pkd",
+            905u32,
+            Some("com.apple.pluginkit.pkd"),
+        ),
+        (
+            "pkd-exec",
+            "/usr/libexec/pkd",
+            906u32,
+            Some("com.apple.pluginkit.pkd.exec"),
+        ),
+        (
+            "nehelper",
+            "/usr/libexec/nehelper",
+            907u32,
+            Some("com.apple.nehelper"),
+        ),
+        (
+            "nehelper-exec",
+            "/usr/libexec/nehelper",
+            908u32,
+            Some("com.apple.nehelper.exec"),
+        ),
+        (
+            "systemstatusd",
+            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+            914u32,
+            Some("com.apple.systemstatusd"),
+        ),
+        (
+            "systemstatusd-exec",
+            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+            915u32,
+            Some("com.apple.systemstatusd.exec"),
+        ),
+        (
+            "iconservicesagent",
+            "/System/Library/CoreServices/iconservicesagent",
+            916u32,
+            Some("com.apple.iconservices.iconservicesagent"),
+        ),
+        (
+            "iconservicesagent-exec",
+            "/System/Library/CoreServices/iconservicesagent",
+            917u32,
+            Some("com.apple.iconservices.iconservicesagent.exec"),
+        ),
+        (
+            "tccd",
+            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+            918u32,
+            Some("com.apple.tccd"),
+        ),
+        (
+            "tccd-exec",
+            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+            919u32,
+            Some("com.apple.tccd.exec"),
+        ),
+        (
+            "localizationswitcherd",
+            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+            920u32,
+            Some("com.apple.localizationswitcherd"),
+        ),
+        (
+            "localizationswitcherd-exec",
+            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+            921u32,
+            Some("com.apple.localizationswitcherd.exec"),
+        ),
+        (
+            "usernotificationsd",
+            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+            922u32,
+            Some("com.apple.usernotificationsd"),
+        ),
+        (
+            "usernotificationsd-exec",
+            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+            923u32,
+            Some("com.apple.usernotificationsd.exec"),
+        ),
+        (
+            "profiled",
+            "/usr/libexec/profiled",
+            924u32,
+            Some("com.apple.managedconfiguration.profiled"),
+        ),
+        (
+            "profiled-exec",
+            "/usr/libexec/profiled",
+            925u32,
+            Some("com.apple.managedconfiguration.profiled.exec"),
+        ),
+        (
+            "mobilegestalthelper",
+            "/usr/libexec/MobileGestaltHelper",
+            926u32,
+            Some("com.apple.mobilegestalt.xpc"),
+        ),
+        (
+            "mobilegestalthelper-exec",
+            "/usr/libexec/MobileGestaltHelper",
+            927u32,
+            Some("com.apple.mobilegestalt.xpc.exec"),
+        ),
+        (
+            "mobileactivationd",
+            "/usr/libexec/mobileactivationd",
+            928u32,
+            Some("com.apple.mobileactivationd"),
+        ),
+        (
+            "mobileactivationd-exec",
+            "/usr/libexec/mobileactivationd",
+            929u32,
+            Some("com.apple.mobileactivationd.exec"),
+        ),
+        (
+            "splashboardd",
+            "/usr/libexec/splashboardd",
+            930u32,
+            Some("com.apple.splashboard"),
+        ),
+        (
+            "splashboardd-exec",
+            "/usr/libexec/splashboardd",
+            931u32,
+            Some("com.apple.splashboard.exec"),
         ),
         (
             "backboardd",
@@ -860,6 +1119,42 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     let started = std::time::Instant::now();
     let mut children: Vec<(&str, u32, libc::pid_t)> = Vec::new();
     for (name, guest_path, pid, want_label, host_binary) in &active {
+        // Spawn Metal/MoltenVK graphics processes (`backboardd-exec` and
+        // `SpringBoard`) as fresh execve() workers so macOS launchd grants each
+        // its own XPC domain for `MTLCompilerService` (MoltenVK shader compile),
+        // avoiding `VK_ERROR_INITIALIZATION_FAILED (-3)` on forked children.
+        if *name == "SpringBoard" || *name == "backboardd-exec" {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["--vpm-worker", *name]);
+                if let Some(ref c) = options.cache {
+                    cmd.arg("--cache").arg(c);
+                }
+                if let Some(ref ci) = options.cache_info {
+                    cmd.arg("--cache-info").arg(ci);
+                }
+                for dir in &options.rootfs {
+                    cmd.arg("--rootfs").arg(dir);
+                }
+                cmd.arg("--ipc-dir").arg(&ipc_dir);
+                cmd.arg("--max-traps").arg(options.max_traps.to_string());
+                cmd.arg("--run-ms").arg(options.run_ms.to_string());
+                if options.quiet {
+                    cmd.arg("--quiet");
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        let child_pid = child.id() as libc::pid_t;
+                        std::mem::forget(child);
+                        children.push((name, *pid, child_pid));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[vpm] exec SpringBoard worker failed ({e}), falling back to fork");
+                    }
+                }
+            }
+        }
         let child_pid = unsafe { libc::fork() };
         if child_pid < 0 {
             return Err(format!("fork {name} failed"));
@@ -896,9 +1191,9 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                 if let Some(label) = *want_label {
                     let is_exec = label.ends_with(".exec");
                     let wait_secs = if is_exec || *name == "installd" || *name == "SpringBoard" {
-                        30
+                        300
                     } else {
-                        12
+                        120
                     };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
@@ -916,7 +1211,49 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                                 // replace its hub.sock process registration and start polling.
                                 std::thread::sleep(std::time::Duration::from_millis(350));
                             }
-                            let _ = client.register_process(run_pid, *name);
+                            if *name == "containermanagerd-exec"
+                                || *name == "containermanagerd-system-exec"
+                            {
+                                let um_wait = std::time::Instant::now();
+                                while um_wait.elapsed() < std::time::Duration::from_secs(5) {
+                                    if client
+                                        .lookup_service("svc_owner:com.apple.mobile.usermanagerd.xpc")
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                    {
+                                        std::thread::sleep(std::time::Duration::from_millis(200));
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                            if *name == "lsd-exec" {
+                                let cm_wait = std::time::Instant::now();
+                                while cm_wait.elapsed() < std::time::Duration::from_secs(5) {
+                                    let cm_ok = client
+                                        .lookup_service("svc_owner:com.apple.containermanagerd")
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                    let cms_ok = client
+                                        .lookup_service("svc_owner:com.apple.containermanagerd.system")
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                    if cm_ok && cms_ok {
+                                        std::thread::sleep(std::time::Duration::from_millis(400));
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                            let reg_name = if run_guest_path != "/usr/libexec/xpcproxy" {
+                                run_guest_path.as_str()
+                            } else {
+                                *name
+                            };
+                            let _ = client.register_process(run_pid, reg_name);
                             eprintln!(
                                 "[fork {name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
                             );
@@ -924,7 +1261,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    if is_exec && run_argv.is_empty() {
+                    if run_argv.is_empty() {
                         unsafe { libc::_exit(0) };
                     }
                     // Let `backboardd-exec` finish `StartWindowServer` (clearing
@@ -932,17 +1269,26 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     // `SpringBoard` issues its first `CARenderServer` `0x9d28`.
                     if *name == "SpringBoard" {
                         let ws_wait = std::time::Instant::now();
-                        while ws_wait.elapsed() < std::time::Duration::from_secs(45) {
+                        let mut ws_ready = false;
+                        while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
                             if let Ok(Some(_)) = client
-                                .lookup_service("svc_owner:com.apple.backboard.display.services")
-                                .or_else(|_| {
-                                    client.lookup_service("svc_owner:com.apple.backboard.watchdog")
-                                })
+                                .lookup_service("svc_owner:com.apple.backboard.watchdog")
                             {
+                                ws_ready = true;
+                                eprintln!(
+                                    "[fork SpringBoard] backboard.watchdog ready after {}ms",
+                                    ws_wait.elapsed().as_millis()
+                                );
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 break;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if !ws_ready {
+                            eprintln!(
+                                "[fork SpringBoard] CARenderServer gate timed out after {}ms",
+                                ws_wait.elapsed().as_millis()
+                            );
                         }
                     }
                 }
@@ -975,7 +1321,50 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                             .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
                     }
                 }
-                eprintln!("[fork {name}] launching pid={run_pid} exec={run_guest_path}");
+                if run_pid == 1 {
+                    for kv in [
+                        "PATH=/usr/sbin:/sbin:/usr/bin:/bin",
+                        "HOME=/var/root",
+                        "USER=root",
+                        "LOGNAME=root",
+                    ] {
+                        let prefix = kv.split('=').next().unwrap_or("");
+                        if !run_envp.iter().any(|e| e.starts_with(&format!("{prefix}="))) {
+                            run_envp.push(kv.to_string());
+                        }
+                    }
+                }
+                if !run_envp.iter().any(|e| e.starts_with("CA_HEARTBEAT_RATE=")) {
+                    run_envp.push("CA_HEARTBEAT_RATE=60".to_string());
+                }
+                if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
+                    && (run_guest_path == "/usr/libexec/lsd"
+                        || run_guest_path.contains("SpringBoard")
+                        || run_guest_path.contains("backboardd")
+                        || run_guest_path.contains("containermanagerd")
+                        || run_guest_path.contains("mobileactivationd"))
+                {
+                    if !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE=")) {
+                        run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
+                    }
+                }
+                if run_pid != 1 {
+                    let is_mobile = run_guest_path.contains("SpringBoard")
+                        || (run_guest_path == "/usr/libexec/lsd"
+                            && !run_argv.iter().any(|a| a == "runAsRoot"));
+                    let (uid, gid) = if is_mobile { (501u32, 501u32) } else { (0u32, 0u32) };
+                    harmonios_runtime::darwin::vpm_proc::register_process(
+                        run_pid,
+                        1,
+                        uid,
+                        gid,
+                        &run_guest_path,
+                    );
+                }
+                eprintln!(
+                    "[fork {name}] launching pid={run_pid} os_pid={} exec={run_guest_path}",
+                    std::process::id()
+                );
                 match guest::run_dyld_with_args(
                     &run_host_binary,
                     &run_guest_path,
@@ -1180,4 +1569,262 @@ fn print_human(outcome: &Outcome, image: &Image, backend: &Backend) {
     if !outcome.detail.is_empty() {
         println!("detail     {}", outcome.detail);
     }
+}
+
+fn seed_mobileactivation_data_ark(var_root: &std::path::Path) {
+    let sys_dir = var_root.join("private/var/containers/Data/System");
+    let Ok(entries) = std::fs::read_dir(&sys_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let meta = dir.join(".com.apple.mobile_container_manager.metadata.plist");
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&meta) else {
+            continue;
+        };
+        if !bytes
+            .windows(b"com.apple.mobileactivationd".len())
+            .any(|w| w == b"com.apple.mobileactivationd")
+        {
+            continue;
+        }
+        let ark = dir.join("Library/internal/data_ark.plist");
+        let _ = std::fs::create_dir_all(ark.parent().unwrap());
+        for (key, typ, val) in [
+            ("-PreSydroDataMigrationCompleted", "bool", "true"),
+            ("-DataMigrationCompleted", "bool", "true"),
+            ("-ActivationState", "string", "Activated"),
+        ] {
+            let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Delete :{key}")])
+                .arg(&ark)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Add :{key} {typ} {val}")])
+                .arg(&ark)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        eprintln!("[vpm] seeded mobileactivationd data_ark.plist at {}", ark.display());
+    }
+}
+
+fn read_identity_panel(root: &std::path::Path) -> Option<(u32, u32, u32)> {
+    let text = std::fs::read_to_string(root.join("System/Library/Caches/harmonios/identity")).ok()?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut ppi = 0u32;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("panel_width=") {
+            w = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("panel_height=") {
+            h = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("panel_ppi=") {
+            ppi = v.trim().parse().unwrap_or(0);
+        }
+    }
+    (w > 0 && h > 0).then_some((w, h, if ppi > 0 { ppi } else { 458 }))
+}
+
+/// Standalone `execve()`'d VPM worker process (used for `SpringBoard` so macOS
+/// gives it a fresh XPC domain for `MTLCompilerService` / MoltenVK).
+fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> {
+    let cache_path = options
+        .cache
+        .as_ref()
+        .ok_or("--vpm-worker requires --cache")?;
+    let info_path = options
+        .cache_info
+        .as_ref()
+        .ok_or("--vpm-worker requires --cache-info")?;
+    for dir in &options.rootfs {
+        harmonios_runtime::host::posix::set_rootfs(dir);
+        if dir
+            .join("System/Library/CoreServices/SystemVersion.plist")
+            .exists()
+        {
+            harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(dir);
+        }
+    }
+    let sys_root = options
+        .rootfs
+        .iter()
+        .find(|r| r.join("System/Library/Caches/harmonios/registry.bin").exists())
+        .or_else(|| {
+            options
+                .rootfs
+                .iter()
+                .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        })
+        .or_else(|| options.rootfs.last());
+    if let Some(root) = sys_root {
+        harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(root),
+            pw,
+            ph,
+            ppi,
+            60,
+        );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
+    }
+    let info = CacheInfo::load(info_path)?;
+    let cache = LoadedSharedCache::load(cache_path, &info)?;
+    let ipc_dir = options
+        .ipc_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_emulator_ipc"));
+    let surfaces_dir = ipc_dir.join("surfaces");
+    let _ = std::fs::create_dir_all(&surfaces_dir);
+    let hub_sock = ipc_dir.join("hub.sock");
+
+    let wait_start = std::time::Instant::now();
+    while !hub_sock.exists() && wait_start.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !hub_sock.exists() {
+        return Err(format!("[worker {worker_name}] hub.sock never appeared"));
+    }
+    harmonios_runtime::mach_hub::set_hub_sock_path(Some(hub_sock.clone()));
+    let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
+    let is_backboardd = worker_name == "backboardd-exec";
+    let default_pid = if is_backboardd { 4u32 } else { 3u32 };
+    let _ = client.register_process(default_pid, worker_name);
+
+    let bs_wait = std::time::Instant::now();
+    while bs_wait.elapsed() < std::time::Duration::from_secs(15) {
+        if let Ok(Some(_)) = client.lookup_service("com.apple.xpc.launchd.bootstrap") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    let label = if is_backboardd {
+        "com.apple.backboardd.exec".to_string()
+    } else {
+        format!("com.apple.{worker_name}")
+    };
+    let mut run_pid = default_pid;
+    let mut run_guest_path = if is_backboardd {
+        "/usr/libexec/backboardd".to_string()
+    } else {
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()
+    };
+    let mut run_argv: Vec<String> = Vec::new();
+    let mut run_envp: Vec<String> = Vec::new();
+    let mut run_bootstrap_target: Option<(u32, String)> = None;
+
+    let sp_wait = std::time::Instant::now();
+    while sp_wait.elapsed() < std::time::Duration::from_secs(300) {
+        if let Ok(Some(job)) = client.poll_spawn(&label) {
+            run_pid = job.pid;
+            run_guest_path = job.executable;
+            run_argv = job.argv;
+            run_envp = job.envp;
+            run_bootstrap_target = job.bootstrap_target;
+            if is_backboardd {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            let _ = client.register_process(run_pid, &run_guest_path);
+            eprintln!(
+                "[exec {worker_name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
+            );
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if run_argv.is_empty() {
+        return Ok(true);
+    }
+
+    if !is_backboardd {
+        let ws_wait = std::time::Instant::now();
+        while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
+            let bb_ok = client
+                .lookup_service("svc_owner:com.apple.backboard.watchdog")
+                .ok()
+                .flatten()
+                .is_some();
+            let rb_ok = client
+                .lookup_service("svc_owner:com.apple.runningboard")
+                .ok()
+                .flatten()
+                .is_some();
+            if bb_ok && rb_ok {
+                eprintln!(
+                    "[exec {worker_name}] backboard.watchdog + runningboard ready after {}ms",
+                    ws_wait.elapsed().as_millis()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    if std::env::var("HM_NATIVE_TIER1").as_deref() == Ok("1") {
+        harmonios_runtime::mach_hub::set_native_tier1_interception(true);
+    }
+    harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
+    let run_host_binary = options
+        .rootfs
+        .iter()
+        .map(|root| root.join(run_guest_path.trim_start_matches('/')))
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("[exec {worker_name}] binary not found: {run_guest_path}"))?;
+
+    let backend = Backend::new(backend::Config {
+        log: None,
+        max_traps: options.max_traps,
+        echo_console: !options.quiet,
+        pid: run_pid,
+    })?;
+    if let Some((target_pid, ref svc)) = run_bootstrap_target {
+        unsafe {
+            let proc_ref = &*backend.process();
+            let _ = harmonios_runtime::mach_hub::MachHub::global()
+                .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
+        }
+    }
+    if !run_envp.iter().any(|e| e.starts_with("CA_HEARTBEAT_RATE=")) {
+        run_envp.push("CA_HEARTBEAT_RATE=60".to_string());
+    }
+    if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
+        && !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE="))
+    {
+        run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
+    }
+    let (uid, gid) = if is_backboardd { (0, 0) } else { (501, 501) };
+    harmonios_runtime::darwin::vpm_proc::register_process(run_pid, 1, uid, gid, &run_guest_path);
+    eprintln!(
+        "[exec {worker_name}] launching pid={run_pid} os_pid={} exec={run_guest_path}",
+        std::process::id()
+    );
+    let run_ms = options.run_ms.max(500);
+    let outcome = guest::run_dyld_with_args(
+        &run_host_binary,
+        &run_guest_path,
+        &run_argv,
+        &run_envp,
+        &cache,
+        &backend,
+        options.max_traps,
+        run_ms,
+    )?;
+    eprintln!(
+        "[exec {worker_name}] pid={run_pid} exec={run_guest_path} status={} traps={} tls={} elapsed={}ms {}",
+        outcome.status_label(),
+        backend.trap_count(),
+        harmonios_emulator::signals::tls_trap_count(),
+        outcome.elapsed.as_millis(),
+        outcome.detail
+    );
+    Ok(true)
 }
