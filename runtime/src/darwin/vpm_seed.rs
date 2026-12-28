@@ -538,7 +538,9 @@ fn heal_stale_launchservices_csstore(
         }
     }
 
-    let required_needles: &[&[u8]] = if is_watchos {
+    let required_needles: &[&[u8]] = if let Some(guest) = crate::darwin::sysctl::tv_guest() {
+        &[guest.launcher().as_bytes()]
+    } else if is_watchos {
         &[b"com.apple.Carousel"]
     } else if !has_poster_appex_on_disk {
         &[b"com.apple.springboard"]
@@ -632,13 +634,77 @@ fn heal_stale_launchservices_csstore(
 }
 
 /// Heal a broken/accumulated PosterBoard `PRBPosterExtensionDataStore`.
+fn has_non_black_poster_home_snapshot(prb_store: &Path) -> bool {
+    let Ok(ver_dirs) = std::fs::read_dir(prb_store) else {
+        return false;
+    };
+    for ver in ver_dirs.flatten() {
+        let ext_dir = ver.path().join("Extensions");
+        let Ok(exts) = std::fs::read_dir(&ext_dir) else {
+            continue;
+        };
+        for ext in exts.flatten() {
+            let cfgs_dir = ext.path().join("configurations");
+            let Ok(cfgs) = std::fs::read_dir(&cfgs_dir) else {
+                continue;
+            };
+            for cfg in cfgs.flatten() {
+                let versions_dir = cfg.path().join("versions");
+                let Ok(vers) = std::fs::read_dir(&versions_dir) else {
+                    continue;
+                };
+                for v in vers.flatten() {
+                    let vpath = v.path();
+                    let Ok(files) = std::fs::read_dir(&vpath) else {
+                        continue;
+                    };
+                    let mut has_atx = false;
+                    let mut has_nonzero_color = false;
+                    let mut saw_meta = false;
+                    for f in files.flatten() {
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with("RuntimeSnapshot-") && fname.ends_with("-home.atx") {
+                            if f.metadata().map(|m| m.len() > 4096).unwrap_or(false) {
+                                has_atx = true;
+                            }
+                        } else if fname.starts_with("RuntimeSnapshotColorStatisticsMetadata-")
+                            && fname.ends_with("-home.plist")
+                        {
+                            saw_meta = true;
+                            if let Ok(plist::Value::Dictionary(root)) = plist::Value::from_file(f.path()) {
+                                if let Some(plist::Value::Array(objs)) = root.get("$objects") {
+                                    for obj in objs {
+                                        if let plist::Value::Dictionary(d) = obj {
+                                            let contrast = d.get("averageContrast").and_then(plist::Value::as_real).unwrap_or(0.0);
+                                            let sat = d.get("averageSaturation").and_then(plist::Value::as_real).unwrap_or(0.0);
+                                            if contrast > 0.001 || sat > 0.001 {
+                                                has_nonzero_color = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_atx && (!saw_meta || has_nonzero_color) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_appex_on_disk: bool) {
-    let has_exkit_service = [
-        "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
-        "System/Cryptexes/OS/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
-    ]
-    .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    let has_erofs = ios_root.join("rootfs.erofs").is_file();
+    let has_exkit_service = has_erofs
+        || [
+            "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+            "System/Cryptexes/OS/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+        ]
+        .iter()
+        .any(|rel| ios_root.join(rel).exists());
     if !has_poster_appex_on_disk || !has_exkit_service {
         return;
     }
@@ -646,6 +712,14 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
     if !prb_store.is_dir() {
         return;
     }
+
+    let wallpaper_enabled = std::fs::read_to_string(
+        ios_root.join("System/Library/Caches/harmonios/features.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|v| v.get("wallpaperEnabled").and_then(|b| b.as_bool()))
+    .unwrap_or(false);
 
     let mut has_system_poster_ext = false;
     let mut has_committed_config = false;
@@ -694,20 +768,66 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
             }
         }
     }
+    let black_heal_marker = var_dir.join("mobile/Library/Application Support/.poster_black_heal_v1");
+    let stale_black_snapshot = wallpaper_enabled
+        && !black_heal_marker.is_file()
+        && !has_non_black_poster_home_snapshot(&prb_store);
     if !has_system_poster_ext
         || !has_committed_config
         || !has_sqlite_db
         || mercury_config_count > 32
+        || stale_black_snapshot
     {
         let _ = std::fs::remove_dir_all(&prb_store);
         let _ = std::fs::remove_file(
+            var_dir.join("mobile/Library/Application Support/DataStoreReadyMarker"),
+        );
+        let _ = std::fs::remove_file(
             var_dir.join("mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"),
         );
+        if stale_black_snapshot {
+            let _ = std::fs::write(&black_heal_marker, b"1\n");
+        }
     }
 }
 
 /// Unconditionally disable iOS 27 `EnhancedGlass` (Liquid Glass multi-pass
 /// CoreImage CPU displacement/blur shaders) in IconServices FeatureFlags.
+/// iPhone Duo: QuartzCore only applies the inner panel's `DisplayRotation` when
+/// `os_feature_enabled("Multitouch", "RotateTouches")` is true (read by backboardd).
+fn seed_multitouch_feature_flags(ios_root: &Path, var_dir: &Path) {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    // Keep both RotateTouches and RPRotateTouches false so the 2007x2853 inner panel
+    // runs in native portrait (669x951) when the phone is upright and rotates into
+    // wide-fold landscape (951x669) together with UIStatusBarWindow via real sensor input.
+    let mut enabled = plist::Dictionary::new();
+    enabled.insert("Enabled".into(), plist::Value::Boolean(false));
+    let mut ff = plist::Dictionary::new();
+    ff.insert("RotateTouches".into(), plist::Value::Dictionary(enabled));
+    let ff_val = plist::Value::Dictionary(ff);
+    let mut sb_enabled = plist::Dictionary::new();
+    sb_enabled.insert("Enabled".into(), plist::Value::Boolean(false));
+    let mut sb_ff = plist::Dictionary::new();
+    sb_ff.insert("RPRotateTouches".into(), plist::Value::Dictionary(sb_enabled));
+    let sb_ff_val = plist::Value::Dictionary(sb_ff);
+
+    let var_ff_dir = var_dir.join("preferences/FeatureFlags/Domain");
+    if std::fs::create_dir_all(&var_ff_dir).is_ok() {
+        let _ = ff_val.to_file_xml(var_ff_dir.join("Multitouch.plist"));
+        let _ = sb_ff_val.to_file_xml(var_ff_dir.join("SpringBoard.plist"));
+    }
+    let lib_prefs = ios_root.join("Library/Preferences");
+    if std::fs::symlink_metadata(&lib_prefs).map(|m| m.file_type().is_dir()).unwrap_or(false) {
+        let lib_ff_dir = lib_prefs.join("FeatureFlags/Domain");
+        if std::fs::create_dir_all(&lib_ff_dir).is_ok() {
+            let _ = ff_val.to_file_xml(lib_ff_dir.join("Multitouch.plist"));
+            let _ = sb_ff_val.to_file_xml(lib_ff_dir.join("SpringBoard.plist"));
+        }
+    }
+}
+
 fn seed_iconservices_feature_flags(ios_root: &Path, var_dir: &Path) {
     let make_disabled = || {
         let mut d = plist::Dictionary::new();
@@ -1043,10 +1163,15 @@ fn seed_control_center(var_dir: &Path) {
     let _ = plist::Value::Dictionary(root).to_file_binary(&cc_icon_state);
 }
 
-/// Seed core first-boot preference plists inside `<ios_root>/private/var` so
-/// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
-/// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
-/// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
+fn seed_tv_button(mobile_prefs: &Path) {
+    let prefs = mobile_prefs.join("com.apple.PineBoardServices.plist");
+    if !prefs.exists() {
+        let mut defaults = plist::Dictionary::new();
+        defaults.insert("WatchListButtonEnabled".into(), false.into());
+        let _ = plist::Value::Dictionary(defaults).to_file_binary(prefs);
+    }
+}
+
 // Apple account sign-in daemons. They are only re-enabled on an existing VM when
 // both the AOT target entry and the on-disk Mach-O are present, matching VPM's
 // ResolveSpawnTargetLocked gate so launchd never spawns unresolvable jobs.
@@ -1060,7 +1185,7 @@ fn heal_apple_account_launchd_jobs(ios_root: &Path, var_dir: &Path) {
     let manifest_path = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
     let Ok(manifest_raw) = std::fs::read_to_string(&manifest_path) else { return; };
     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_raw) else { return; };
-    let mut ready: Vec<(&str, &str)> = Vec::new();
+    let mut ready: Vec<&str> = Vec::new();
     for (label, guest) in APPLE_ACCOUNT_DAEMON_TARGETS {
         let in_manifest = manifest.get("targets").and_then(|v| v.as_array())
             .map(|arr| arr.iter().any(|t| t.get("guestPath").and_then(|p| p.as_str()) == Some(*guest)))
@@ -1069,58 +1194,65 @@ fn heal_apple_account_launchd_jobs(ios_root: &Path, var_dir: &Path) {
         let rel = guest.trim_start_matches('/');
         let on_disk = ios_root.join(rel).is_file()
             || ios_root.join("System/Cryptexes/OS").join(rel).is_file();
-        if on_disk { ready.push((*label, guest)); }
+        if on_disk { ready.push(*label); }
     }
     if ready.is_empty() { return; }
-
-    let disabled_plist = var_dir.join("db/com.apple.xpc.launchd/disabled.plist");
-    if let Ok(plist::Value::Dictionary(mut d)) = plist::Value::from_file(&disabled_plist) {
-        let mut changed = false;
-        for (label, _) in &ready {
-            if d.remove(*label).is_some() { changed = true; }
-        }
-        if changed { let _ = plist::Value::Dictionary(d).to_file_xml(&disabled_plist); }
-    }
 
     let xpc_dir = ios_root.join("System/Library/xpc");
     let cur_path = xpc_dir.join("launchd.plist");
     let Ok(plist::Value::Dictionary(mut cur_root)) = plist::Value::from_file(&cur_path) else { return; };
-    let mut cur_ld = cur_root.get("LaunchDaemons").and_then(|v| v.as_dictionary())
-        .cloned().unwrap_or_default();
+    let Some(cur_ld) = cur_root.get_mut("LaunchDaemons").and_then(plist::Value::as_dictionary_mut) else { return; };
     let orig_ld = plist::Value::from_file(xpc_dir.join("launchd.plist.orig")).ok()
         .and_then(plist::Value::into_dictionary)
         .and_then(|mut r| r.remove("LaunchDaemons").and_then(plist::Value::into_dictionary))
         .unwrap_or_default();
 
     let mut changed = false;
-    for (label, _) in &ready {
-        let already = cur_ld.values().any(|j| j.as_dictionary()
-            .and_then(|d| d.get("Label")).and_then(|l| l.as_string()) == Some(*label));
-        if already { continue; }
-        let found_in_orig = orig_ld.iter().find(|(_, v)| v.as_dictionary()
-            .and_then(|d| d.get("Label")).and_then(|l| l.as_string()) == Some(*label));
-        if let Some((k, job)) = found_in_orig {
-            if let Some(mut jd) = job.as_dictionary().cloned() {
-                jd.remove("Disabled");
-                cur_ld.insert(k.clone(), plist::Value::Dictionary(jd));
-                changed = true;
-                continue;
+    let mut restored = Vec::new();
+    for label in ready {
+        let matches_label = |job: &plist::Value| {
+            job.as_dictionary().and_then(|d| d.get("Label")).and_then(plist::Value::as_string) == Some(label)
+        };
+        if let Some(job) = cur_ld.values_mut().find(|job| matches_label(job)) {
+            if let Some(dict) = job.as_dictionary_mut() {
+                changed |= dict.remove("Disabled").is_some();
             }
-        }
-        let leaf = format!("{}.plist", label);
-        let lp = ios_root.join("System/Library/LaunchDaemons").join(&leaf);
-        if let Ok(plist::Value::Dictionary(mut jd)) = plist::Value::from_file(&lp) {
-            jd.remove("Disabled");
-            cur_ld.insert(format!("/System/Library/LaunchDaemons/{leaf}"), plist::Value::Dictionary(jd));
+        } else {
+            let (key, mut job) = if let Some((key, value)) = orig_ld.iter().find(|(_, v)| matches_label(v)) {
+                (key.clone(), value.clone())
+            } else {
+                let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+                let Ok(value) = plist::Value::from_file(ios_root.join(&key[1..])) else { continue; };
+                if !matches_label(&value) { continue; }
+                (key, value)
+            };
+            if cur_ld.contains_key(&key) { continue; }
+            let Some(dict) = job.as_dictionary_mut() else { continue; };
+            dict.remove("Disabled");
+            cur_ld.insert(key, job);
             changed = true;
         }
+        restored.push(label);
     }
-    if changed {
-        cur_root.insert("LaunchDaemons".into(), plist::Value::Dictionary(cur_ld));
-        let _ = plist::Value::Dictionary(cur_root).to_file_binary(&cur_path);
+    if changed && plist::Value::Dictionary(cur_root).to_file_binary(&cur_path).is_err() {
+        return;
+    }
+
+    // Never drop a disable override for a job missing from the active launch table.
+    let disabled_plist = var_dir.join("db/com.apple.xpc.launchd/disabled.plist");
+    if let Ok(plist::Value::Dictionary(mut d)) = plist::Value::from_file(&disabled_plist) {
+        let mut updated = false;
+        for label in restored {
+            updated |= d.remove(label).is_some();
+        }
+        if updated { let _ = plist::Value::Dictionary(d).to_file_xml(&disabled_plist); }
     }
 }
 
+/// Seed core first-boot preference plists inside `<ios_root>/private/var` so
+/// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
+/// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
+/// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
 pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let var_dir = ios_root.join("private/var");
     crate::darwin::sysctl::load_identity_from_ios_root(ios_root);
@@ -1140,7 +1272,8 @@ pub fn seed_simulator_boot_preferences(ios_root: &Path) {
                 .and_then(|d| d.as_array())
                 .is_some_and(|arr| !arr.is_empty())
         });
-    if !bb_cfg_has_digitizer {
+    let tv = crate::darwin::sysctl::tv_guest();
+    if !bb_cfg_has_digitizer && tv != Some(harmonios_format::iokit_registry::TvGuest::AppleTv) {
         if let Some(parent) = bb_cfg.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1497,6 +1630,19 @@ systemusers:*:299:mobile\n",
         "SBEnableControlCenterPrototypeFeatures".into(),
         plist::Value::Boolean(true),
     );
+    if crate::darwin::sysctl::is_iphone_duo() {
+        // iPhone Duo (`V68AP`) renders the circular bottom-trailing Spotlight
+        // Search button on both cover (D76) and unfolded inner (D77) screens
+        // when `SBHomeScreenDefaults.showsHomeScreenSearchAffordance` is YES.
+        sb_dict.insert(
+            "SBHomeScreenShowsSearchButton".into(),
+            plist::Value::Boolean(true),
+        );
+        sb_dict.insert(
+            "SBHomeScreenShowsSearchAffordance".into(),
+            plist::Value::Boolean(true),
+        );
+    }
     let _ = plist::Value::Dictionary(sb_dict)
         .to_file_binary(managed.join("com.apple.springboard.plist"));
 
@@ -1634,6 +1780,10 @@ systemusers:*:299:mobile\n",
     let _ = plist::Value::Dictionary(buddy)
         .to_file_binary(mobile_prefs.join("com.apple.purplebuddy.plist"));
 
+    if tv == Some(harmonios_format::iokit_registry::TvGuest::AppleTv) {
+        seed_tv_button(&mobile_prefs);
+    }
+
     // 3a. On watchOS, skip iPhone pairing setup via `com.apple.nanobuddy.plist`.
     let is_watchos = is_watchos_root(ios_root);
     if is_watchos {
@@ -1683,18 +1833,24 @@ systemusers:*:299:mobile\n",
     let guest_apps_changed = sync_installed_guest_apps(ios_root, &var_dir);
 
     // 6. Heal stale/empty LaunchServices `.csstore` databases (single-pass streaming scan).
+    let targets_json = std::fs::read_to_string(
+        ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json"),
+    )
+    .unwrap_or_default();
     let has_collections_poster = [
         "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
         "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
     ]
     .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    .any(|rel| ios_root.join(rel).exists())
+        || targets_json.contains("CollectionsPoster");
     let has_mercury_poster = [
         "System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
         "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
     ]
     .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    .any(|rel| ios_root.join(rel).exists())
+        || targets_json.contains("MercuryPosterExtension");
     let has_poster_appex_on_disk = has_collections_poster || has_mercury_poster;
     heal_stale_launchservices_csstore(
         &var_dir,
@@ -1794,9 +1950,6 @@ systemusers:*:299:mobile\n",
     const KEPT_APP_PLUGINS: &[&str] = &[
         "WeatherWidget.appex",
         "CalendarWidgetExtension.appex",
-        "CalculatorWidget.appex",
-        "WorldClockWidget.appex",
-        "LauncherControlExtension.appex",
         "BarcodeScannerWidgetExtension.appex",
     ];
     for app_root in [apps_dir.clone(), ios_root.join("System/Applications")] {
@@ -1820,13 +1973,16 @@ systemusers:*:299:mobile\n",
                 }
                 if KEPT_APP_PLUGINS.iter().any(|k| *k == p_name)
                     || p_name.contains("Poster")
-                    || (p_name.contains("Control") && !p_name.contains("AdaptiveMusic"))
+                    || (p_name.contains("Control")
+                        && !p_name.contains("AdaptiveMusic")
+                        && !p_name.contains("LauncherControl"))
                     || p_name.contains("Toggle")
                 {
                     continue;
                 }
                 let lower = p_name.to_ascii_lowercase();
                 let is_bg_widget = lower.contains("widget")
+                    || lower.contains("launchercontrol")
                     || lower.contains("tipsswift")
                     || lower.contains("newstag")
                     || lower.contains("newstoday")
@@ -1864,6 +2020,7 @@ systemusers:*:299:mobile\n",
 
     // 8b. Unconditionally disable iOS 27 `EnhancedGlass` in IconServices FeatureFlags.
     seed_iconservices_feature_flags(ios_root, &var_dir);
+    seed_multitouch_feature_flags(ios_root, &var_dir);
 
     // 9. Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
     seed_control_center(&var_dir);
@@ -1878,11 +2035,9 @@ systemusers:*:299:mobile\n",
         crate::darwin::iokit_sim::device_profile_for_machine(&machine);
     // iPhone Duo (`iPhone19,4` / `V68AP`) uses ArtworkDeviceSubType 2034 on the
     // outer 1398x2034 panel and 2853 on the unfolded 2853x2007 inner panel.
-    let subtype = if machine == "iPhone19,4" && dm.render_width > dm.render_height {
-        2853
-    } else {
-        base_subtype
-    };
+    // Xcode keeps ArtworkDeviceSubType=2034 for both panels; SpringBoard then keeps
+    // the compact right-side status bar on the unfolded inner panel as well.
+    let subtype = base_subtype;
     let marketing_name = String::from_utf8_lossy(marketing_bytes)
         .trim_end_matches('\0')
         .to_string();
@@ -1994,6 +2149,28 @@ systemusers:*:299:mobile\n",
                                 "ArtworkDeviceIdiom".to_string(),
                                 plist::Value::String(idiom.clone()),
                             );
+                            changed = true;
+                        }
+                    }
+                    if machine == "iPhone19,4" {
+                        // QuartzCore AppleDisplay reads MGCopyAnswer("DisplayExtendedProperties")
+                        // (obfuscated key pR+R7mU9EhKaQ/yQNzP/9w) as an array of dicts indexed
+                        // by IOMFB `primary` (0 = active main, 1 = secondary).
+                        let inner_main = dm.render_width > dm.render_height;
+                        let rot_deg = 0.0;
+                        let surf_type = if inner_main { 2 } else { 1 };
+                        let mut d0 = plist::Dictionary::new();
+                        d0.insert("DisplayRotation".into(), plist::Value::Real(rot_deg));
+                        d0.insert("DeviceSurfaceType".into(), plist::Value::Integer(surf_type.into()));
+                        let mut d1 = plist::Dictionary::new();
+                        d1.insert("DisplayRotation".into(), plist::Value::Real(rot_deg));
+                        d1.insert("DeviceSurfaceType".into(), plist::Value::Integer(surf_type.into()));
+                        let desired = plist::Value::Array(vec![
+                            plist::Value::Dictionary(d0),
+                            plist::Value::Dictionary(d1),
+                        ]);
+                        if extra.get("pR+R7mU9EhKaQ/yQNzP/9w") != Some(&desired) {
+                            extra.insert("pR+R7mU9EhKaQ/yQNzP/9w".to_string(), desired);
                             changed = true;
                         }
                     }
@@ -2401,10 +2578,15 @@ mod tests {
         plist::Value::Dictionary(root_dict).to_file_binary(xpc.join("launchd.plist")).unwrap();
         let mut orig_root = plist::Dictionary::new();
         orig_root.insert("LaunchDaemons".into(), plist::Value::Dictionary(orig_ld));
-        plist::Value::Dictionary(orig_root).to_file_binary(xpc.join("launchd.plist.orig")).unwrap();
-        plist::Value::Dictionary(dis).to_file_xml(launchdb.join("disabled.plist")).unwrap();
-
+        let disabled = launchdb.join("disabled.plist");
+        plist::Value::Dictionary(dis).to_file_xml(&disabled).unwrap();
         let var_dir = root.join("private/var");
+        // A compiled target alone is insufficient until launchd has a matching job.
+        let before = std::fs::read(&disabled).unwrap();
+        heal_apple_account_launchd_jobs(&root, &var_dir);
+        assert_eq!(std::fs::read(&disabled).unwrap(), before);
+
+        plist::Value::Dictionary(orig_root).to_file_binary(xpc.join("launchd.plist.orig")).unwrap();
         heal_apple_account_launchd_jobs(&root, &var_dir);
         let after1 = std::fs::read(xpc.join("launchd.plist")).unwrap();
         heal_apple_account_launchd_jobs(&root, &var_dir);
@@ -2742,6 +2924,21 @@ mod tests {
         assert!(!known_good.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tv_guest_home_button_preserves_user_settings() {
+        let dir = std::env::temp_dir().join(format!("hm-tv-button-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("com.apple.PineBoardServices.plist");
+        seed_tv_button(&dir);
+        let mut prefs = plist::Value::from_file(&path).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs["WatchListButtonEnabled"].as_boolean(), Some(false));
+        prefs.insert("WatchListButtonEnabled".into(), true.into());
+        plist::Value::Dictionary(prefs.clone()).to_file_binary(&path).unwrap();
+        seed_tv_button(&dir);
+        assert_eq!(plist::Value::from_file(&path).unwrap().into_dictionary(), Some(prefs));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

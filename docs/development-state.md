@@ -1,3 +1,242 @@
+### 2026-12-28 Preserve the no-metal-renderer host build
+
+- The upstream converter renderer integration tests build the runtime with `--no-default-features`. The Duo swap paths referenced `ohos_swapchain` unconditionally, but that module only exists with `metal-renderer` on supported platforms, causing E0433 at the async and synchronous swap rotation calls.
+- Guard the two rotation calls with the same cfg as `ohos_swapchain`, leaving the active display check, fallback presentation and signal handling unchanged. Ubuntu host `cargo check`/build with no default features passed; both existing renderer integration tests passed, and default-feature runtime `cargo check` passed. A temporary target-directory symlink was used only in the local validation environment because the integration test computes a default archive path. No on-device rendering claim or phone reinstallation.
+
+### 2026-12-28 冷启动大幅提速：`iPhone Duo`（`iPhone19,4` / `24C69`）全量 `FEAT_CSSC` AOT 重写 + 启动期去抖动（`BOOT_READY 17.67s`）
+
+- **根因定位**：
+  1. **`FEAT_CSSC` 百万级 `SIGILL` 陷阱风暴**：`iOS 27.3` `iPhone19,4` `dyld_shared_cache` 全库启用了 ARMv8.9 `FEAT_CSSC`（`umin`/`umax`/`smin`/`smax`/`ctz`/`cnt`/`abs`），而 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) 此前仅对 24 个硬编码 dylib 白名单重写且漏掉 `CNT`/`ABS`，导致 `libsystem_pthread`（`_qos_class_self`）、`CoreUI`（`_CSIRenditionBlockData`/`_NSBitSetFindNext`）、`libsystem_trace`、`UIKitCore`、`libswiftObservation`、`libcorecrypto` 等在 60s 内触发 **2,500,001+ 次 `SIGILL_HOT`**（~50,000 次/秒），主线程白白消耗 26s+ 内核陷入开销。
+  2. **启动期内存回收抖动与阻塞**：[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 原 12s 启动静默窗口过短，在 `t=13..18s` 触发 5 次 `BgReclaim p=2`（换出 3.8 GB、`mmap_lock` 停顿 1.67s）；[rootfs_pack.cpp](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.cpp) 每次 EROFS 路径查询争抢全局 `gMountMutex` 并做无缓存 `pread`；[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) `FORCE_RUN_AT_LOAD_LABELS` 启动期拉起 23 个守护进程争抢 CPU；[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 保留的 `CalculatorWidget`/`WorldClockWidget`/`LauncherControlExtension` 在启动期循环崩溃。
+- **改动**：
+  1. [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)：移除 24-dylib 白名单，对整个 `dyld_shared_cache` 所有代码段全量 AOT 重写 `FEAT_CSSC`（补齐 `CNT`（保留完整 `q0` 与 `NZCV`）与 `ABS`（`cmp`+`cneg` 保留 `NZCV`），允许 `reg` 形态使用 `XZR`/`WZR`）；扩展 stub 页尺寸至 `2MiB/1MiB/256KiB/64KiB/16KiB` 并将 `STUB_PAGE_HEADROOM` 提至 `80`、`cssc_reserve` 提至 `64`。实测 `iPhone19,4` 重写 **704,591 处 CSSC**（仅占 `40/166` 页，覆盖率 **99.86%**）。
+  2. [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：启动静默期延长至 `45s`（仅当 `VmRSS >= 4500 MB` 才提前唤醒），上调 `pressure=1/2` 与 `rssEmergency` 阈值避免启动期误换出。
+  3. [rootfs_pack.cpp](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.cpp)：加入无锁 `thread_local` mount 缓存、`metaMap` 零系统调用 `memcpy`、栈上目录缓冲与 16 分片 `shared_mutex` 路径缓存（正/负结果均缓存）。
+  4. [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)、[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs)：精简 `FORCE_RUN_AT_LOAD_LABELS` 至 8 个启动必需进程；过滤启动期循环崩溃插件（含 `LauncherControlExtension.appex`）；抑制 `WidgetRenderer_Default`/`PosterBoard` 启动期 `0x8badf00d` 看门狗；修复 `harmonios factory-reset` 读取 `active_vm.json` 动态定位活跃 VM 目录；完善 `SurfaceTextures` 全部 6 种 XR 格式匹配与 `displayed()` 回读。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t38_boot_opt` / `hmruntime payloadSha256: b82c0b0c4ea7cb32` / `hmc_0cbc: 9de0e0fc6fca6438` / `hm2_0cbc: c6d32eaf5adda0c6`）**：
+  - **`BOOT_READY`**：`36.6s`（优化前）/ `24.0s`（仅 pager/EROFS）→ **`17.67s`**（`elapsedMs=17674`，首帧 Vulkan zero-copy `+6.39s`）。
+  - **`SIGILL_HOT`**：`2,500,001+` 次 → **`1` 次**（缓存内 `SIGILL` 彻底归零）。
+  - **`SpringBoard` `CFRunLoopRun` 就绪**：`+58.7s` → **`+32.4s`**（**-45%**）；全启动期 **`0` 次 `VPM fault`**，前 `45s` **`0` 次 `BgReclaim`**（`+45.8s` 仅轻度 `p=1` 合计 `55ms`，`PSS=2224 MB`）。
+- **已知遗留项**：
+  - `chronod`、`WidgetRenderer_Default`、`WeatherWidget`、`CalendarWidgetExtension` 与 `PosterBoard` 均已存活，`chronod` 已写出 `CAAR` 归档（`private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache`），但桌面外屏 `Weather`/`Calendar` 仍为白卡、`PosterBoard` 未自动初始化 `PRBPosterExtensionDataStore`（壁纸黑底），待下一步排查。
+
+### 2026-12-28 AssistiveTouch 悬浮球新增实时性能/帧率浮窗（`FpsOverlayHud` + `getIosSimulatorPerfSnapshot`）
+
+- **改动**：
+  1. [vpm_simulator.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.h)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/types/libhm_load_probe/Index.d.ts)：在 `OnSimulatorPresentSurfaceGpu`/`OnSimulatorPresentSurface` 中挂接零堆分配环形采样器 `PerfHudTracker`，在 `metal_objc_bridge.cpp` 增加非破坏性单调总计（`hm_metal_objc_gpu_hud_totals`），并通过后台低频线程 `dlopen("libohhidebug.so")` 异步采样 `OH_HiDebug_GetSystemCpuUsage()` 与 `OH_HiDebug_GetGraphicsMemory()`，新增 NAPI 接口 `getIosSimulatorPerfSnapshot()` 实时聚合 `FPS`、目标 `VSync Hz`、`P50/P95`、24 桶历史帧率柱图、`CPU%` + 大小核频率、`GPU%` + 显存、`MEM%` + 已用内存与温度。
+  2. [FpsOverlayHud.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/FpsOverlayHud.ets)：实现紧凑型（`176×72 vp`）深色半透明等宽字体性能浮窗（左上 `FPS`/`P95`/大号帧率与 `/targetHz`/渲染器状态，右上 24 柱分级配色历史帧率图与 `TEMP`，底部 `CPU`/`GPU`/`MEM` 三列进度条及数值，支持自由拖拽定位；仅开启时按 500ms 轮询，关闭零开销）。
+  3. [AssistiveTouchOverlay.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/AssistiveTouchOverlay.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：在悬浮球展开菜单顶部中格新增「帧率显示 / 关闭帧率」开关（`sys.symbol.average_speed`，开启态青绿色高亮）并透传原生采样回调。
+- **排坑记录**：
+  - 在 `FpsOverlayHud.ets` 中引入 `@kit.PerformanceAnalysisKit` 的 `hidebug` 会触发 HarmonyOS `NativeModuleManager` 模块名冲突（`[NMM:1466] app module: Name mismatch: default/harmonios != hidebug`），导致 `loadRuntime()` 丢失 `attachRenderSurface`。改由原生 C++ 后台线程 `dlopen("libohhidebug.so")` 调用 `OH_HiDebug_*` 后彻底避免冲突。
+  - ArkUI `@Builder` 按值传入原始类型参数不会随 `@State` 更新重绘、`ForEach` 仅用索引做 key 也不会重绘变化的元素，导致 `CPU/GPU` 冻结在首次 `0%` 且柱图不更新；将三列指标内联到 `build()` 并将 `ForEach` key 改为 `` `${idx}_${sample}` `` 后恢复实时刷新。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `harmonios payloadSha256: 9f00c6141fea8da2` / `hmruntime payloadSha256: 339f0192ea67986b`）**：
+  - 冷启 `BOOT_READY 23.2s`（`frames=42`），开启浮窗后右上角紧凑显示 `27/120`、`P95 73.0MS`、`VK P50 31.9 · 125D`、实时柱图、`TEMP 29.0C`、`CPU 94%`（`2.0/1.2` GHz）、`GPU 62%`（`1008M`）、`MEM 93%` 双段运存条（左侧亮青色 `2.3G` 果易通 `PSS` 占用 + 底层红色至 `93%` 的整机 `10.5G` 总占用），全部指标实时跳动。
+
+### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 状态栏圆环、搜索按钮、90° 展开旋转与短边控制器真机验证
+
+- **根因定位与修复（`t21` / `t24`）**：
+  1. **展开态右上角正置状态栏（`AxisAlignableSplit2007`）**：`SystemStatusUI` 选择 `STUIStatusBarVisualProvider_AxisAlignableSplit2007`（横排正置时间 + 圆形 Wi-Fi/信号环）要求 `screen._exclusionArea.rect.size == (37, 37) pt`，但 `SpringBoard` `+[UISDisplaySingleRectShape sb_displayShapeForScreenType:]` 对 `screenType 32`（D77 内屏）返回 `(125.33, 36.67) pt`（仅对 `31` 返回 `(37, 37) pt`）。在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 新增 `InstallDuoInnerDisplayShapeGuard`，在 `iPhone19,4` 上将 `screenType 32 -> 31` 映射，原生激活 `AxisAlignableSplit2007`。
+  2. **右下角圆形搜索按钮（`SBHSearchButton`）**：`-[SBHomeScreenController iconManager:willUseRootFolderControllerConfiguration:]` 在 `_isHomeScreenSearchButtonEnabled`（31/32 均为 YES）之后还校验 `SBHomeScreenDefaults.showsHomeScreenSearchAffordance`。在 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 的托管 `com.apple.springboard.plist` 中为 `iPhone19,4` 写入 `SBHomeScreenShowsSearchButton=true` 与 `SBHomeScreenShowsSearchAffordance=true`。
+  3. **展开 90° 平滑旋转、屏幕跟随手机与真实传感器透传**：
+     - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 与 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：移除 `panel_orientation` 强行将 `1 -> 3` 的旧覆盖，并统一 `DisplayRotation=0` 与双 FeatureFlag 关闭，使 `SBHomeScreen` 与 `UIStatusBarWindow` 共享原生坐标系（竖屏握持呈竖屏 `669×951`，横屏旋转由真实手机加速度计传感器驱动 iOS 同步横屏）。
+     - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：在 `DuoFoldRenderer` 顶点着色器加入 Z 轴平滑 `roll`（竖屏宿主展开 `0°→180°` 时丝滑旋转 `0°→90°` 放大铺满，横屏宿主 `roll=0°`），并同步 UV 逆旋与 1:1 触控映射。
+     - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 与 [DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets)：为 Duo 启用 `AUTO_ROTATION_RESTRICTED` 跟随手机旋转；姿势控制器固定在屏幕短边（竖屏底部横向胶囊，横屏右侧纵向胶囊 + 纵向滑条）。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t21` & `t24` / `harmonios payloadSha256: 389287bb99787e74` / `hmruntime payloadSha256: 5758f7117dae0f2c`）**：
+  - **闭合态（`0°`，`t21-closed`）**：右上角正置 `10:58` + 绿色充电/Wi-Fi 圆环、右侧竖排 Dock、右下角圆形搜索按钮 `🔍` 全部正确显示。
+  - **展开态（`180°`，`t24`）**：`BOOT_READY 33.1s`，3D 外壳丝滑旋转 `90°` 铺满竖屏，右上角正置 `11:43`/`11:46` + 绿色充电/Wi-Fi 圆环，底部横排 Dock，1:1 触控可正常打开「信息」App。
+  - **半折（`90°`）与实时闭合（`0°`）**：3D 书本折痕自然贴合实景内容，实时闭合顺滑回正无黑屏、无转圈。
+- **已知遗留项**：
+  - 壁纸仍为黑色、小组件空白（`com.apple.linkd` 补丁已合入 `ios_system_prep.rs`，需重做 `iossystm.hsp` 后验证；PosterBoard 黑壁纸待另行排查）。
+
+### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 展开 4+4 阔折叠内屏、半折与闭合全态真机验证
+
+- **根因定位（静态反编译真实 `iPhone19,4_27.3_24C69_Restore.ipsw` `dyld_shared_cache_arm64e_x1`）**：
+  1. `QuartzCore` `CA::WindowServer::AppleDisplay::update_display_limits`（`0x184486b88..0x184486bb8`）同时要求 **两个** FeatureFlag 才应用内屏 270° 旋转：`Multitouch/RotateTouches` **以及** `SpringBoard/RPRotateTouches`。此前仅开启前者，导致内屏一直停在竖屏 `669×951` 无法匹配 SpringBoardHome 的 D77（`951×669 @3x, subtype=2034`）。
+  2. `DisplayExtendedProperties` 由 `libMobileGestalt.dylib`（混淆键 `pR+R7mU9EhKaQ/yQNzP/9w`）从 DeviceTree `display0`/`display1` 的 `display-rotation` 生成，并由 `QuartzCore` 按 `IOMFB.primary`（`0`/`1`）索引。仅 `AppleInternalDisplay`（`disp0`）会应用该旋转。
+  3. 展开态时 `disp0` 切换为 `2007×2853 @ 270°`（`primary=true`、`display1=270`、双 FeatureFlag 开启），闭合态保持 `1398×2034 @ 0°`（`primary=false`、`display1=0`、双 FeatureFlag 关闭），同时保持 `ArtworkDeviceSubType=2034`。
+  4. `BackBoardHIDEventFoundation` 通过小驼峰 `"displayUUID"` 绑定触摸屏与显示屏；`inject_hid_touch` 统一路由到活跃主屏 `disp0`（`DisplayID=1`）；`ohos_swapchain.rs` 对 270° 旋转后的内屏纹理执行 `90°` 顺时针 UV 矫正（与 `load_probe.cpp` 触摸逆变换对齐），并在实时闭合且无独立外屏帧时无缝投射内屏右半屏（4×4 图标 + 右侧 Dock），消除黑屏。
+- **改动文件**：
+  - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)、[load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)（重新启用 `com.apple.linkd` 以解决小组件 `CHSIntentReference` 崩溃，需重做系统包后生效）。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t19` / `harmonios payloadSha256: e12edd9d4e2b87...` / `hmruntime payloadSha256: d9b432e113cb5c...`）**：
+  - **闭合冷启动（`0°`）**：`BOOT_READY 34.2s`，`1398×2034`（`466×678 pt` D76），4×4 应用图标、正立右上角紧凑时钟+充电/Wi-Fi 环、右侧竖排 Dock，1:1 无变形。
+  - **展开冷启动（`180°`）**：`2853×2007`（`951×669 pt` D77），真实 4+4 阔折叠双半屏（左半屏小组件、右半屏 4×4 图标、右侧竖排 Dock），1:1 无黑边无拉伸。
+  - **半折（`90°`）**：3D 书本折痕自然分屏，左右半屏内容完整无裁切。
+  - **实时闭合（`180° -> 0°`）与再展开（`0° -> 180°`）**：零黑屏、零转圈，实时闭合无缝显示右半屏 4×4 图标与右侧 Dock，再次展开完整恢复双半屏。
+- **已知遗留项**：
+  - 壁纸仍为黑色、小组件空白（`com.apple.linkd` 补丁已合入 `ios_system_prep.rs`，需重做 `iossystm.hsp` 后验证；PosterBoard 黑壁纸待另行排查）。
+  - 展开态右侧状态栏仍为竖向旋转状态条，待后续配合真机双屏热切换进一步对齐紧凑圆环样式。
+
+### 2026-12-28 Rust 原生系统服务全量性能优化与本机 `--release` Benchmark 实测（含 OHOS 平台条件接入）
+
+- **改动范围**：
+  1. **通用 XPC 编解码基础层**（[decoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/decoder.rs)、[encoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/encoder.rs)）：新增单次遍历 `XpcDecoder::dictionary_for_each` 与 `parse_value_shallow`（避免在已校验的 `parse_root` 上重复线性扫描与递归重校验）；`XpcReplyBuilder::new_simple` / `new_complex_with_ports` 仅清零消息头而非整块调用方缓冲区（消除每次回复清零 32 KiB 缓冲的开销）。
+  2. **`cfprefsd`**（[cfprefsd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/cfprefsd.rs)）：`CacheEntry` 直接缓存预编码 `bplist: Arc<[u8]>`（只读域加载后立即丢弃 `plist::Dictionary` AST，省 5–10× 缓存内存并彻底消除读命中时的整表深拷贝与 `to_writer_binary` 重序列化）、`RwLock` 替代 `Mutex`、单次解析全部 XPC 字段、`resolve_plist_path` 复用 `Metadata` 消除重复 `stat()`、快速跳过不存在的 `Managed Preferences` 目录、幂等写无变化跳过落盘、按平台限制缓存条数（OHOS 256 / 桌面 1024）。
+  3. **`containermanager`**（[containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)）：缓存已创建的容器目录集合（热查零 `create_dir_all`）、`cmd=39` 跳过未使用的 `ReplyContainersArray` 构建、栈上构造 `sandbox_token` 与单容器回复（消除每次调用 32 KiB + 16 KiB 堆分配与清零）、单次 XPC 请求解析。
+  4. **`notification_center`（`NativeNotifydEngine`）**（[notification_center.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/notification_center.rs)）：`parse_mig_cstring` 改为零分配 `Cow<'_, str>`、内联 `FxHasher` 替代 SipHash、将 `id_to_name` / `entries_by_id` / `subscribers_by_name` 合并为单张 `NameEntry` 表并预计算 `boot_bit`、单订阅者零堆分配 `SmallSubscribers`、`RwLock` 读锁加速 `GET_STATE*`/`CHECK` 未变化快速路径。
+  5. **`logd` / `timed` / `profile` / `bootstrap` / `core_animation` / `locationd` / `mobilegestalt` / `runningboard`**：
+     - [logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)：`truncate_clean` 纯 ASCII 快速路径、锁外释放淘汰项、零分配大小写无关搜索 + `limit > 0` 倒序早停、固定 64B XPC 回复模板；**OHOS 平台（`#[cfg(target_env = "ohos")]`）** 缩减内存环形缓冲至 `1024` 条（省 75% 日志内存）并按需 `dlsym` 动态接入 `libhilog_ndk.z.so` 的 `OH_LOG_Print` 转发 `Error`/`Fault` 日志。
+     - [timed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/timed.rs)：5s TTL 时区缓存与单次 XPC 解析；**OHOS 平台（`#[cfg(target_env = "ohos")]`）** 动态 `dlsym` 调用 `libbegetutil.z.so` 的 `GetParameter("persist.time.timezone")` 直读鸿蒙系统时区。
+     - [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：`resolve_mach_service` 静态 `match` 跳表 + `OnceLock` 缓存 `HM_NATIVE_*` 环境变量覆盖。
+     - [bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/bootstrap.rs)：`Borrow<str>` 零分配查询 + `RwLock`。
+     - [core_animation.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/core_animation.rs)、[locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs)、[mobilegestalt.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/mobilegestalt.rs)、[runningboard.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/runningboard.rs)：精简清零范围、长度/首字节预过滤、单次 XPC 字段解析。
+  6. **本机基准测试**（[services_bench.rs](file:///Users/oboard/Development/Harmonios/runtime/benches/services_bench.rs)）：新增覆盖全部服务的 `--release` benchmark（`cargo bench --manifest-path runtime/Cargo.toml --bench services_bench`）。
+- **本机验证证据（尚未部署真机复测，OHOS `dlsym` 分支待真机交叉编译实测）**：
+  - 单元测试：`cargo test --manifest-path runtime/Cargo.toml --lib services::` **27/27 passed**，`xpc::tests` **passed**。
+  - `--release` Benchmark 关键提升（macOS 本机）：`cfprefsd/read_hit_large_100k` `42,257.7 -> 9,323.8 ns`（**4.53×**）、`cfprefsd/batch_op5_10` `308.4 -> 78.0 µs`（**3.95×**）、`containermanager/cmd39_query_group` `1,970.8 -> 512.3 ns`（**3.85×**）、`notifyd/register_and_cancel` `536.1 -> 137.4 ns`（**3.90×**）、`notifyd/check_token` `113.6 -> 29.3 ns`（**3.88×**）、`logd/query_4096_filtered` `618.0 -> 6.5 µs`（**95.1×**）、`timed/get_timezone` `2,476.4 -> 135.3 ns`（**18.3×**）、`profile/resolve_mach_hit` `140.3 -> 4.7 ns`（**29.9×**）。
+
+### 2026-12-27 限制 MPVolumeView 初始化替换的作用范围（HOP-AL00，iOS 27.3）
+
+- `MPVolumeView` 可能继承 `UIView` 的 `init`。直接修改查到的 `Method` 会影响其他视图，让它们跳过自身的 `initWithFrame:`。原版 Aidoku 0.9.1 在首次点击时可能退出，书架菜单也可能缺少文字。
+- 音量兼容层仅在 `MPVolumeView` 上覆盖三个初始化入口，继续复用现有音量桥接。保留继承实现，缺少运行时符号时跳过该项。未改其他模块的方法替换策略。
+- Pura X Max 实测两次从鸿蒙桌面冷启。书架菜单可读，能关闭、切换浏览和历史，能进入设置和外观并返回。核对了来宾进程及实际画面。未验证排序和筛选子菜单、实际阅读以及其他机型。
+- 回归检查应覆盖父类、兄弟类、原有子类实现及缺符号路径。复测应用时保留系统模块与主包，使用同版本、同签名的原运行时包即可回退。
+
+### 2026-12-27 `v1001574` `iPhone Duo` GPU 3D 外壳与 Xcode DeviceHub 级折展动画实机验证
+
+- **改动**：
+  1. [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：重写 `DuoFoldRenderer` 与 `DUO_FOLD_MSL`，在单一 Vulkan 渲染通道中以完整 3D 挤压网格渲染双半机壳（圆角拉丝钛金属 3D 侧壁、中轴圆柱铰链、右侧电源键、背面外屏 `disp0` 非对称 `8pt/59pt` 圆角与铰链边轨、正面内屏 `disp1` 与折痕环境光遮蔽），严格对齐 Xcode DeviceHub 运动学（`rightTilt = 14°·sin(fold)`、`leftAngle = fold - rightTilt`、中轴 X 平移 + Z 后退、`#1B1A23` 画布底色、闭合态外框纵横比 `0.7222`），使用解析式片元背面剔除（`dot(N, V) <= 0 -> discard`）配合画家顺序实现 `0°..180°` 无深度缓冲精确遮挡。
+  2. [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：缓存双屏最新 `IOSurface` ID（`disp0`/`disp1`），在 `hm_iokit_set_duo_hinge` 时通过无锁后台合并线程触发 GPU 重绘（静止桌面也能 60–120fps 流畅折展），并发布归一化触控区域 `hm_iokit_get_duo_touch_rect` 与 `hm_iokit_is_iphone_duo`。
+  3. [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp) & [load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)：Duo 模式下保持 Swapchain 为全舞台尺寸 `w×h`（折展全程零 Swapchain 重建），并在 `OnXcDispatchTouchEvent` 中将触控坐标映射至当前渲染屏幕矩形。
+  4. [DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`XComponent` 常驻全舞台尺寸、`#1B1A23` 统一画布底色、Xcode 风格底部姿态胶囊（闭合/半折/展开/角度滑块），并将折展插值升级为临界阻尼弹簧曲线（`1 - (1 + ωt)e^{-ωt}`, `ω = 6.8`, `8ms` tick）。
+- **验证**：
+  - macOS 单元测试：`cargo test --lib ohos_swapchain::tests` **6/6 passed**（含 `duo_fold_msl_compiles_to_valid_air_and_library`）。
+  - 真机验证（`MRT-AL10` / `v1001583` / `hmruntime payloadSha256: 9f6f4707b4576a1b` / `harmonios payloadSha256: e12edd9d4e2b87b8`）：
+    - 修正展开态 `open_aspect` 固定为宽横屏 `1.4215`（`951×669 pt`，闭合态竖屏 `0.7222`），并保持 `inner_rot = 0°` 正向采样；
+    - 实拍 `0°` 闭合态（竖屏 + 左侧拉丝钛金属铰链轨 + 右侧大圆角与电源键）、`90°` 半折态（3D 挤压金属侧壁、左叶 3D 透视折弯、14° 右叶反倾与折痕阴影）及 `180°` 展开态（宽横屏 `1.4215` 无中缝大屏与统一外框），与 Xcode DeviceHub 录屏比例一致。
+
+### 2026-12-27 `v1001566` `iPhone Duo` 展开态比例 1:1 与闭合/半折/展开实机验证
+
+- **改动（[DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets)）**：
+  - `openFit` 改为按 `this.frameLandscape` 动态匹配 `display=1` 实际方向（`2007×2853` 竖屏 / `2853×2007` 横屏），彻底消除展开态画面被横向拉宽的问题；
+  - `duoStage` 内层 `XComponent` 宽度移除 `!this.frameLandscape` 限制，展开时始终铺满双半屏（零左半屏黑边）；
+  - 配合 `3588d6b7` 去掉提前强制上报横屏的 `effective_landscape` 覆盖。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `v1001566` / PID `31802`）**：
+  - `Loaded saved Duo posture=2`、`BOOT_READY 28.515s`（`frames=33`）、宿主保持竖屏 `1272×2860`；
+  - **展开 `180°`**：1:1 比例清晰显示（圆形 Dock 图标、顶部 `22:26` 状态栏、无拉宽、无左半屏黑边）；
+  - **半折 `90°`**：书本折痕阴影居中自然分屏；
+  - **闭合 `0°` → 重新展开 `180°`**：全程无崩溃、无卡菊花；
+  - **待续项**：`display=0` 与 `display=1` 热切换时，若目标面板处于静止状态未发出新 `SwapEnd`，画面仍停留于上一面板的末帧——下一步在 `iokit_sim.rs` 按 `display` 缓存末帧并在切换时立即重绘。
+
+### 2026-12-27 `v1001565` `iPhone Duo` 真双屏 (`disp0`+`dispsec`) 与内屏全屏激活（零左半屏黑边）
+
+- **根因定位（`v1001562`–`v1001564` 真机验证）**：
+  1. `sync_display_timing`（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）将 `IOMFBDisplayPrimary` 极性写反（`p.index as u32`），且缺少小写的 `"primary"` 属性，导致 `backboardd`/`SpringBoard` 启动时始终只认识 `display=0`（外屏）。
+  2. 补齐 `"primary": Bool(p.index == 0)` 后（`v1001563`），`iOS 27.3` 真双屏立刻激活（`display=1 2007x2853` + `display=0 1398x2034`），但 `SpringBoard` 报 `ShellSceneKit/Platform+FBSDisplayMonitor.swift:207: Fatal error: Found non-main display with nil uniqueId`（`primary-1`）。
+  3. 扩大 UUID 属性查询日志（`v1001564`）抓到精确缺失键名 **`IOMFBUUID`**（`backboardd` 对 `node=263/581` 均查询返回 `found=false`）。
+  4. `enableDuoMode()`（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）在 `aboutToAppear()` 中未显式传入 `filesDir`，存在拿不到 `getUIContext().getHostContext()` 导致忽略 `duo_posture.json` 的风险。
+- **改动**：
+  1. [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：修正 `IOMFBDisplayPrimary` 极性、补齐 `"primary"` / `"IOMFBUUID"` / `"DisplayUUID"` / `"displayUUID"` / `"unique-id"`；在 `set_display_geometry` 中同步切换 `PANEL_ON` / `INNER_PANEL_ON`；`io_display_service_port` 优先返回当前激活面板节点；`PendingAsyncSwap` 增加 `display` 与 `rotation_deg`，仅将激活面板帧送显并对非激活面板照常 `signal_shared_event`。
+  2. [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：`RgbaBlitRenderer` 扩展支持 `0°/90°/180°/270°` 旋转及旋转后宽高比计算，新增 `set_source_rotation_deg` / `source_rotation_deg`。
+  3. [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`enableDuoMode` / `detectGuestModeFromRoot` 显式传递 `filesDir`，补齐 `loadSavedDuoPosture` / `enableDuoMode` / `pushDuoStateToNative` 日志并修正 `hilog` 格式占位符。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `v1001565` / PID `16636`）**：
+  - `posture=2` 冷启动 **`BOOT_READY 26.283s`**（`frames=38`），**不再崩溃于 `Found non-main display with nil uniqueId`**；
+  - `display=1`（`2007×2853`）与 `display=0`（`1398×2034`）双屏同时存活；展开态整块大内屏全宽显示（顶部 `22:04` 状态栏 + 底部 4 图标 Dock，无左半屏黑边），闭合可无崩溃返回（`pushDuoStateToNative: posture=0`）。
+  - **待续项**：`display=1` 当前由 `SpringBoard` 按竖屏 `2007×2853` 渲染（顶部时间、底部 Dock），在 `DuoShell` 强转宿主横屏时会被拉宽（需收尾去掉强制 `effective_landscape` 覆盖并重编验证，以及完善 `disp0`/`dispsec` 热切换与 AssistiveTouch 全键盘快捷键）。
+
+### 2026-12-27 `v1001558` Rust `cfprefsd` 正式打通并默认开启（`CFPreferencesPropertyList` binary plist 协议对齐）
+
+- **根因定位（`v1001557` 实机抓包）**：在 `mach_hub.rs` 采样真实 iOS 27.3 `cfprefsd -> SpringBoard` XPC 回复确认，系统返回键名并非 `CFPreferencesCurrentApplicationValues`（`0xf000` 字典），而是 **`CFPreferencesPropertyList` = `0x8000`（`XPC_TYPE_DATA`，binary plist 字节流）**（另附可选 `CFPreferencesShmem{Name,Index,State}`）。
+- **改动**：
+  1. [cfprefsd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/cfprefsd.rs#L516-L536)：`encode_read_reply_dict` 改为 `plist::to_writer_binary` 序列化后写入 `CFPreferencesPropertyList`（`XPC_TYPE_DATA`），同步更新全部单元测试（**6/6 passed**）。
+  2. [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L4509-L4524)：保留 `pre_ool_payloads` 回退，移除临时抓包日志。
+  3. [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs#L67-L74)：将 `cfprefsd` 设为 `default_enabled: true`。
+- **真机验证（`MRT-AL10` / `iPhone Duo` / `v1001558` / PID `14069`）**：
+  - `ps` 确认 **`/usr/sbin/cfprefsd` 已完全消失**，由 Rust 原生服务接管；
+  - **零 `Setup.app`、零 `purplebuddy`、零 `voicedial` 崩溃**，截图确认完整简体中文桌面、右侧 Dock 与 3D 外壳正常渲染；
+  - `BOOT_READY 24.489s`；启动期 `SimMemStats#2`：`procs=32 thr=348 VmRSS=3220MB(anon=395) VmSwap=113MB MemAvail=2588MB vmas=22805`；
+  - 全部 9 个壁纸/小组件宿主与扩展（`PosterBoard`、`WidgetRenderer_Default`、`MercuryPosterExtension` 等）均成功启动常驻（未再被 `pressure-cold-ui` 误杀），后续需进一步排查其画面仍为空白/白色的 XPC 渲染链路。
+
+### 2026-12-27 `v1001555`/`v1001556` 真机定位 Rust `cfprefsd` 根因与 OOL 回退修复
+
+- **已修复并保留（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：`NativeServiceKind::Cfprefsd` 补齐 `pre_ool_payloads` 回退（与 `Containermanagerd` 一致）。`v1001555` 将 `BOOT_READY` 从 `35.6s` 压到 **`26.2s`**、`SimPipeline createUs=63.5ms maxUs=12.4ms driverHits=140/140`、`v1001556` **`BOOT_READY 24.3s`**（`anon=661–703MB`）。
+- **`Setup.app` 根因已 100% 缩小（待抓真实 `cfprefsd` 回复格式对照）**：`v1001556` `[native-cfprefsd]` 实机 `hilog` 显示 `op=1 domain="com.apple.purplebuddy"` **已正确命中 `private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist` 并读取 `keys=11`**（`managed=true` 返 `keys=0`，`managed=false` 返 `keys=11`）。因此问题不在路径查找，而在 `encode_read_reply_dict` 的 XPC 回复协议/键名（当前写死 `CFPreferencesCurrentApplicationValues`，与真实 iOS 27 `CoreFoundation` 回复不匹配）；临时诊断日志已清理，`default_enabled` 保持 `false`。
+
+### 2026-12-27 `v1001553`/`v1001554` 真机 A/B 验证 Rust `notifyd`/`cfprefsd` 与壁纸/小组件驱逐保护
+
+- **壁纸/小组件驱逐保护（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3491-L3504)）**：
+  - `pressure-cold-ui` 现在仅在 `vmas >= 50000` 或 `availMb < 1024`（宿主真实内存吃紧）时才驱逐 `PosterBoard` / `WidgetRenderer_Default`，不再因可回收文件页抬高 `VmRSS`（`3757–4087 MB`）而误杀。
+  - `v1001554` 实测 `VmRSS=4087MB(anon=638 file=3448) MemAvail=1913MB`，`PosterBoard` 未再被驱逐。
+- **Rust `notifyd` 与 `cfprefsd` 真机 A/B 隔离结论（已保持 `default_enabled: false`，待续查）**：
+  - `v1001553`（`notifyd=true, cfprefsd=true`）：复现 `anon=2070MB`、`VmSwap=1869MB`、`MemAvail=123MB`，引发 `SpringBoard`/`backboardd`/`chronod`/`PosterBoard` 全面 XPC 超时；无 `[native-notifyd]` 告警日志，说明泄漏位于 `mach_hub` 投递/回复路径而非 `notification_center.rs` 自身表大小。
+  - `v1001554`（`notifyd=false, cfprefsd=true`）：**`anon=422–638MB`、`VmSwap=448–554MB`、`MemAvail=1832–3236MB`**（彻底证实 `anon` 泄漏 100% 来自 `notifyd`），`BOOT_READY 35.6s`，`SimPipeline createUs=169ms maxUs=37.9ms driverHits=138/138`，但仍拉起了 `/Applications/Setup.app/Setup`（尽管 `private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist` 存在），故暂回退 `default_enabled: false`。
+
+### 2026-12-27 `iPhone Duo`（`v1001552`）帧率突破验证（`ni.att=0`、`bbMs=2.35 ms/帧`、`56.9–61.2 FPS`、`createUs 19.47s -> 0.12s`）与壁纸/小组件/Rust 服务进展
+
+- **真机实测结果（`MRT-AL10` / `iPhone19,4` 外屏 `1398×2034 @3x`）**：
+  - **基线（`24708`）→ 优化后（`v1001552` / `53712`、`54780`、`57299`）**：
+    - `M2vCounts` `ni.att`（`ExtendedRange` 拒绝直录）：`196–888` → **`0`**（壁纸开启后出现 `inl=77 ni(dc=0 att=0 lay=0 act=0 drw=0)` 100% 直录）；
+    - `bbMs` 单帧 CPU 编码：`10.6–14.5 ms/帧`（`n=293–306 ms` 尖峰）→ **`2.35 ms/帧`**（57 帧 / 1672 draws：`e=10 d=88 n=19 c=4 s=12 r=1`）；
+    - `SimPipeline`：`warmed=49` → **`131` (+`translated=48`, `loaded=179/179`, `drop=0`)**、`driverMisses=43` → **`0`**（`dSave=0`, `wOnThr=0`）、`createUs=19.47 s` → **`0.12 s`（启动）/ `0.37–0.59 s`（稳态）**、`maxUs=868.7 ms` → **`18.9–100.1 ms`**；
+    - 动画突发 FPS：`12.6–39.4 fps` / `dtUs p95=75–911 ms` → **`56.9–61.2 fps` / `dtUs p95=18.8–19.8 ms`**，`sw=4/465/375`；截图确认桌面与图标正常无花屏；
+    - 注：`harmonios shell input swipe` 合成触摸按 10Hz 发包导致不翻页（仅 1 pass/frame），需真机物理滑动做持续翻页评估。
+- **本轮已合入并验证的核心改动**：
+  1. **`metal2vulkan-runtime` `inline_first.rs` + `work_counts.rs`**：证明 `nan_clear::keeps_nan_sign` 在 `called==true` 时恒为 `false`，放开无 `stand_in`/`planes`/`linear_bound` 的 `ExtendedRange`（`BGR10XR`/`RGB10A82PXR10`）直录（`HM_M2V_INLINE_XR=0` 可回退），并拆分 `AttachmentsRefused` 细分计数。
+  2. **`metal2vulkan-runtime` `render.rs`**：消除 `degrade_extended_range_blends` 每 draw 的 `BTreeMap`/`Vec` 堆分配、`RenderLowering::draw` 2 次 `Arc` clone 与重复 `shape_inputs()`。
+  3. **`metal2vulkan-runtime` `exit_guard.rs` + `shader_cache/{worker,driver}.rs`**：OHOS/Linux `lower_to_utility()` 通过 `SYS_gettid` + `setpriority(10)` + `OH_QoS_SetThreadQoS(1)` 降 `metal2vulkan-warm` 优先级；`QUEUED_WRITES=256`、`QUEUED_BYTES=64 MiB`；`driver.rs` 对已保存的 cache 跳过冗余 `vkGetPipelineCacheData` + SHA-256。
+  4. **`native/graphics/metal_objc_bridge.cpp`**：TLS `FastSlot` 缓存不可变 `noCopy` 元数据并修复创建线程 `hasNoCopy=false` 过期槽；新增 `t_noCopyPassEpoch` / `t_noCopyDrawEpoch` 去重 `memcpy`；去掉 `EncSetVertexBuffer` 热路径原子 RMW。
+  5. **`runtime/src/ohos_swapchain.rs`**：重叠 `wait_until_scheduled()` 与 `wait_for_fences()`，并将 `encode_signal_vk_semaphore` 合并进 `RgbaBlitRenderer::blit_to_rgba` command buffer（`ohos_swapchain::tests` 6/6 passed）。
+  6. **`runtime/src/metal_objc.rs`**：预热预算 `16 MiB` → `64 MiB`（`HM_PIPELINE_WARMUP_BUDGET_MB`），`pipeline_records` 通道 `256` → `1024`，扩展 `SimPipeline` 诊断字段。
+  7. **壁纸/小组件与 Rust 服务**：
+     - 查明 Duo 默认 `features.json` 为 `wallpaperEnabled: false` / `widgetsEnabled: false`；`vpm_proc.rs` 修复 `WeatherWidget.appex` 门控与 `stamp_final` 不匹配。真机写入合法 JSON 后 `PosterBoard` 与 `WidgetRenderer_Default` 均成功拉起，但 `r=3` 时 `VmRSS=3757MB` 触发 `pressure-cold-ui` 驱逐了 `PosterBoard`（后续需给 `PosterBoard`/`WidgetRenderer` 加启动保护并启用瘦身后的 Rust 服务）。
+     - Rust 服务 `cfprefsd.rs`（消除永久负缓存、补齐 `ByHost`/`Managed Preferences`，6/6 passed）与 `notification_center.rs`（共享 `Arc<str>`、自动裁剪无订阅且 `state==0` 名称、硬上限与 500/s 突发抑制，4/4 passed）均已修毕，待单独开开关上真机验证（合计预计再省 `~75–80 thr`、`~4,100–4,500 VMAs`）。
+
+### 2026-12-27 安装器接入 Apple TV 4K（完整 OTA `.aea`）与 HomeView（`.ipsw`）内置下载及端侧解包（仅单测与构建验证）
+
+- **改动内容**：
+  1. **镜像目录与在线获取**（[IpswCatalog.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswCatalog.ets)）：
+     - 为 `SUPPORTED_IPSW_RULES` 与 `IPSW_DEVICE_PRESETS` 新增 `HomeAccessory17,1`（HomeView 27+）与 `AppleTV14,1`（tvOS 27+ 完整 OTA）。
+     - **HomeView**：复用 `https://api.ipsw.me/v4/device/HomeAccessory17,1?type=ipsw` 实时拉取官方 `.ipsw`（并内置 `27.3 24V669` 与 `27.3.1 24V690` 离线回退，与 iDroid `Device.java` 对齐）。
+     - **Apple TV 4K**：因 Apple 仅发布完整 OTA `.aea` 而不提供 `.ipsw`，新增 `fetchTvosFullOtaFromAppleDb` 从 `api.appledb.dev/ios/tvOS/main.json` + `tvOS;<build>.json` 拉取无 `prerequisiteBuild` 的完整 OTA `.aea`（并内置 `27.3 24K312` 与 `27.3.1 24K330` 离线回退）。
+  2. **下载器与安装器 UI**（[IpswDownloader.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswDownloader.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)、[IpswDownloadPanel.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/IpswDownloadPanel.ets)）：
+     - 移除 `Index.ets` 中针对 `isTvGuest` 屏蔽在线下载面板与版本选择器的特判，使 Apple TV 4K 与 HomeView 均支持多连接断点续传下载、切换版本、外部下载/复制链接以及本地导入（tvOS 本地选择器同时放行 `.ipsw` 与 `.aea`）。
+     - `IpswDownloader` 新增 `.aea` 完整性校验（文件大小 + `AEA1` 文件头魔数）。
+  3. **端侧原生 `.aea` 完整 OTA 解包**（[lzraven.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/lzraven.rs)、[ota_aea.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ota_aea.rs)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)、[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)）：
+     - 参照 `external_refs/iDroid/tools/fwprep/{lzraven,aar.go,ota.go}` 移植纯 Rust `LZRaven` 解码器、`AA01`/`YAA1` Apple Archive 流式解析器与 `pbzm` 分块读取器，复用已有 `AeaRandomAccess` 按 `AEA1` 魔数识别（兼容 `/proc/self/fd/N`）并接入 `validate_tv_firmware`、`build_unified_environment_from_ipsw_streaming_impl` 与 `rebuild_ioscache_from_ipsw`。
+- **验证证据（未做真机下载、打包部署与实机启动验证）**：
+  - Apple CDN 实时 `HTTP 200` `HEAD` 校验：`HomeAccessory17,1` `27.3 24V669`（`8,534,079,936` B）与 `AppleTV14,1` `27.3 24K312`（`4,966,055,936` B，确认 `AEA1` profile 1 + `wkms` FCS key 封装）；`api.ipsw.me` 返回 `HomeAccessory17,1` `27.3.1`/`27.3`；`api.appledb.dev` 返回 `tvOS 24K312`/`24K330` 完整 OTA。
+  - Rust 单测：`tools/converter` `lzraven` + `ota_aea` + `tv_firmware` + `combined_homeview` **8/8 passed**（含 `external_refs/iDroid` 全部 9 组真实 `.rav` 参考向量：`byte`/`noise`/`text`/`mixed`/`blocks`/`arm64`/`arm64-phase2`/`x86`/`both`）；`ohos-installer/rust` **7/7 passed**。
+  - ArkTS 构建：`ohos-installer` `hvigorw assembleHap` **BUILD SUCCESSFUL**。
+  - 真机部署时需通过 `ohos-installer/scripts/package_installer.sh` 重新交叉编译 `libhm_installer.so` 并签名安装，真机端侧完整下载/解包/启动待实测。
+
+### 2026-12-27 移植 `tiann/iDroid` 核心性能优化（系统路径无锁缓存、`madvise`/`fcntl` 内核预读、`ulock_wake` 无锁空唤醒跳过与 `metal2vulkan` 管线/命令池优化）
+
+- **本轮从 `tiann/iDroid`（`#5179`、`#5198`、`#3663`、`#5020`）移植并经单测验证的 6 项性能优化**：
+  1. **无锁直接映射系统路径解析缓存**（[sys_path_cache.h](file:///Users/oboard/Development/Harmonios/native/platform/sys_path_cache.h)、[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)，源自 iDroid `#5179`）：为不可变 iOS 系统前缀（`/System` 排除 `/System/Library/Caches` 与 `/System/Volumes`、`/usr` 排除 `/usr/local`、`/bin`、`/sbin`）建立 4096 槽位 `alignas(64)` `atomic_flag` 非阻塞缓存（按 `root` 隔离），并在文件系统变更路径触及缓存前缀时递增原子 generation 立即失效，消除冷启动和运行期大量重复 `lstat()`。
+  2. **Darwin `madvise` 真实内核预读/访问模式透传**（[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)，源自 iDroid `#5198`）：在无锁快速路径中将 `MADV_NORMAL(0)` / `MADV_RANDOM(1)` / `MADV_SEQUENTIAL(2)` / `MADV_WILLNEED(3)` 页对齐后按 `<= 1 MiB` 分块（单次上限 `16 MiB`）透传给宿主 `madvise()`，减少冷启动同步主缺页（`majflt`）；保留 `MADV_DONTNEED..MADV_PAGEOUT` 的安全无害行为。
+  3. **Darwin `fcntl(F_RDADVISE / F_SPECULATIVE_READ / F_RDAHEAD)` 真实内核预读**（[fcntl_ops.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/fcntl_ops.rs)，源自 iDroid `#5198`）：在 Linux/OHOS 下将 `F_RDADVISE`、`F_SPECULATIVE_READ` 按 `<= 1 MiB` 分块（上限 `16 MiB`）透传给 `posix_fadvise(POSIX_FADV_WILLNEED)`，将 `F_RDAHEAD` 透传给 `POSIX_FADV_SEQUENTIAL`/`POSIX_FADV_NORMAL`，保持全部 XNU 参数校验语义。
+  4. **`ulock_wake` 64-Stripe 原子计数无锁空唤醒跳过**（[ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs)，源自 iDroid `#5179`）：为 64 个 waiter shard 各增加缓存行对齐的 `AtomicUsize` 活跃 waiter 计数，按 Dekker 顺序在 `wait()` 登记前 `SeqCst` 递增、在 `wake()` 入口 `SeqCst` fence + `Acquire` 判零直接返回 `ENOENT`，消除大量空 `ulock_wake` 的 shard 锁竞争。
+  5. **`metal2vulkan-runtime` 永久性管线创建失败缓存**（[making.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/pipeline/making.rs)，源自 iDroid `#3663`）：在 `Making<K, V>` 中新增 `Entry::Failed(Error)`，仅缓存确定永久性错误（`Unsupported`/`Vulkan`/`Invalid`/`NotImplemented`/`AppleOnly`，排除瞬时 `OutOfMemory`/`DeviceLost`），避免每帧重复编译被驱动永久拒绝的管线。
+  6. **`metal2vulkan-runtime` Command Pool 定期 `RELEASE_RESOURCES` 释放**（[spares.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/spares.rs)，源自 iDroid `#5020`）：每个复用 command pool 累积 `64` 次重用后在 `reset_command_pool` 传入 `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`，防止移动端驱动（Arm Mali / Maleoon）在长时间滚动中滞留每-image-view 内存导致宿主 VMA 暴涨。
+- **审计确认 Harmonios 已有（无需重复移植）的 iDroid 同类优化**：
+  - `metal2vulkan-runtime` 新版 `render_target.rs` 已对 `Memoryless` 附件使用 `DontCare::Discarded`（`STORE_OP_DONT_CARE`）；`shader_cache/worker.rs` 已将 pipeline cache 持久化异步化；`vpm_simulator.cpp` 已具备前后台大核绑核与 `setpriority`；`vpm_proc.rs` 已实现 `pid_suspend`/`pid_resume` 进程挂起。
+- **本机单元测试验证结果（尚未部署真机复测 FPS/冷启耗时）**：
+  - C++17 & C++20 [native_sys_path_cache.cpp](file:///Users/oboard/Development/Harmonios/tests/native_sys_path_cache.cpp)：**passed**（0 warnings），[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp) C++17 `-fsyntax-only` 通过。
+  - Rust `harmonios-runtime` `ulock` + `fcntl_ops`：**18 passed, 0 failed**（`0.38s`）。
+  - Rust `metal2vulkan-runtime` `pipeline::making::tests`：**2 passed, 0 failed**（`0.00s`）。
+
+### 2026-12-27 真实 `iPhone19,4` 虚拟机冷启恢复 **右侧竖向 Dock + `13:20` 状态栏**、`OHNativeWindow` 几何恢复与 WatchOS 洋红块定位（`MRT-AL10` / `v1001543`–`v1001544`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001544`）**：
+  1. **`iPhone Duo`（`iPhone19,4` / `24C69`）恢复原生右侧竖向 Dock 与右侧状态栏**：
+     - 真机确认 `iPhone19,4` 的 `SpringBoard` 始终以 `@3x` 运行（即使 `chosen/display-scale=2` 与 `.mg_cache_mode_v1=1912x1344@2x:308:iPhone19,4:sub2853_v7`）。`renderScale=0.67` 会将外屏逻辑尺寸缩为 `312×454 pt` 导致布局错位；切至 **`1.0x` 原生 `1398×2034 @3x`（`466×678 pt`）** 后，`17.2s` 达成 `BOOT_READY`，右侧竖向 Dock（电话/Safari/信息/音乐）与右侧 `13:20` 时钟/充电环/Wi-Fi/信号完整呈现，且 `vpm_simulator.cpp` 已为 Watch 与 Duo 面板锁定 `renderScale=1.0`。
+  2. **`OHNativeWindow` 几何重置恢复（`4b2f0408`）**：修复 `DuoShell` `XComponent` 重排将 `OHNativeWindow` 重置回 `543×764`（`stride=2304`）导致 `iPhone19,4` 内屏 `native-window-invalid-buffer` 黑屏；所有帧均 `ok=1 status=frame-presented`。
+  3. **`renderScale` / `display-scale` 初始化顺序修复（`586215ff`）**：前移 `features.json` 读取至 `vpm_seed` 之前，并统一由 `render_display_metrics().display_scale` 写入 `chosen/display-scale` 与 `product/artwork-scale-factor`。
+  4. **WatchOS（`watchOS 27.2` `24S118` / `Watch7,1`）排查结果**：
+     - 确认已启用 GPU Vulkan 加速（`backboardd`、`Carousel`、`NanoSettings` 均注册 `Rust-backed Vulkan MTLDevice ok=1`）。
+     - 已屏蔽 watchOS 的 `IgnoreSolariumHardwareCheck` 并接入麦克风权限/通道（`9c70602d`）。
+     - `NanoSettings` 顶部异常色块实测为均匀 **`(255, 64, 255)`**（`#FF40FF`）；已实机验证跳过 `metal2vulkan` `fresh_patterned` 后仍存在，已回退无效修改，待继续排查 watchOS 顶部 `NavigationStack` 材质/着色器路径与 `mobiletimerd`/表冠交互。
+
+### 2026-12-27 `iPhone Duo` 正向 `2853×2007` 内屏冷启验证、展开态持久化与 `MobileSafari` App Group 保护（`MRT-AL10` / `v1001538`–`v1001540`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001540`，`harmonios=e4d362985d832231`、`hmruntime=05fdeeddfc9b8aec`）**：
+  1. **`iPhone Duo` `2853×2007` 内屏倒置修复**（[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)）：拆分 `is_landscape` 与 `flip_180`（`flip_180 = is_landscape && !is_iphone_duo()`），修复 `2853×2007` 横屏内屏被翻转 180° 的问题；真机冷启截屏确认画面正向清晰、3D 钛金属外框贴合无畸变。
+  2. **`iPhone Duo` 展开态持久化**（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）：新增 `duo_posture.json` 读写（`loadSavedDuoPosture` / `saveDuoPosture`），非折叠屏重启模拟器时自动保持上次展开/折叠姿态。
+  3. **`MobileSafari` `App Group` / `createDirectoryAtURL: nil` 防护**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：在 `isUserApp` 的 `sigsetjmp` 保护钩子点调用 `InstallGuestAppGroupContainerFallback(ccCalls)`；真机 `v1001538` 启动 `19.38s` 达成 `BOOT_READY`，确认各用户应用均已挂载（`Installed NSFileManager App Group fallback`）。
+  4. **`SpringBoard`/`Carousel` `launchd` 保活**（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）：prune stamp 升至 `v80` 并写入 `KeepAlive=true`、`ThrottleInterval=1`；`duo-reconfig` 仅清理旧 `SpringBoard` PID。
+- **真机实测确认的固件边界**：
+  1. 当前 `MRT-AL10` 安装的是 `iPhone14,8`（`24C69`）基础固件，在 `iPhone Duo`（`iPhone19,4` / `2853×2007` 与 `1398×2034`）下缺少 `V68AP` 专属 `SpringBoardHome` 布局资源与 `STUIStatusBarVisualProvider`，因此：Dock 仍位于底部横向拉伸，状态栏左上角显示 `中国电信` 而未显示时间；切回标准 iPhone 机型（如 `iPhone 17 Pro Max`）可正常显示左上角时间与右上角信号/Wi-Fi/电量。
+  2. 热切换展开触发 `backboardd` 重启后，`runningboardd` 终止旧 `SpringBoard`，`launchd` 仍不自动重拉 `com.apple.SpringBoard`（即便 `KeepAlive=true`）；目前可通过 `duo_posture.json` 持久化后冷启直接进入 `2853×2007` 内屏。
+
 ### 2026-12-27 多 HSP 自动拆包、VMware 风格统一安装器、SimulatorRunner 模块化、ContainerManager 沙盒令牌修复与 iPhone Duo 3D/展开优化（`MRT-AL10` / `v1001535`–`v1001536`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69`）**：
@@ -13,6 +252,11 @@
   1. **iPhone Duo 热展开后 `SpringBoard` 未被 `launchd` 自动拉起**：热切换触发 `backboardd` 重启后，`runningboardd` 终止旧 `SpringBoard`（`sig=9`），但 `launchd` 未自动重新拉起 `com.apple.SpringBoard`，导致内屏停留在菊花界面，尚未看到 `2853×2007` 内屏桌面与右侧 Dock 栏；需进一步排查 `launchd`/`runningboardd` 重拉 `SpringBoard` 链路及原生双物理 display 调度。
   2. **`MobileSafari` 后续异常**：已越过 `sandbox_extension_consume(NULL)`，后续遇到 `NSInvalidArgumentException: -[NSFileManager createDirectoryAtURL:withIntermediateDirectories:attributes:error:]: URL is nil`。
   3. **watchOS 待修项**：`NavigationStack` 顶部紫色方块高斯模糊渲染与麦克风音频输入。
+
+### 2026-12-27 Apple TV 与 HomeView 实验性支持（仅单元测试）
+
+- [固件准备、操作和复现记录](experiments/2026-12-27-tv-homeview.md)涵盖 AppleTV14,1 的遥控与有线或无线外屏、HomeAccessory17,1 桌面款的方形触控与本地用户卷。独立视频输出要求宿主系统提供第二块可用显示屏，镜像模式保留本机画面。
+- 66 项单元测试通过。另有线程名控制与旧机型身份断言 2 项失败，在未修改的 `dcd32e34` 复现。预连接外屏现在等待本机渲染表面和运行时就绪，避免提前切换失败。未进行真实 OTA 转换、设备启动、视频输出或集成测试。
 
 ### 2026-12-27 iOS 宿主状态栏全量透传、精确 `@2x` 缩放、鸿蒙原生 AssistiveTouch 与安装器细节优化（`MRT-AL10` / `v1001528`）
 

@@ -1,6 +1,128 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.hash;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if rem.len() >= 4 {
+            let word = u32::from_ne_bytes(rem[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            for &b in &rem[4..] {
+                h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+            }
+        } else {
+            for &b in rem {
+                h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+            }
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.hash = (self.hash.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Inline-optimized subscriber list: zero heap allocation for 0 or 1 subscriber,
+/// contiguous cache-friendly storage for typical fanout sizes.
+#[derive(Debug, Default)]
+enum SmallSubscribers {
+    #[default]
+    Empty,
+    One((u32, i32)),
+    Many(Vec<(u32, i32)>),
+}
+
+impl SmallSubscribers {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: (u32, i32)) {
+        match self {
+            Self::Empty => *self = Self::One(key),
+            Self::One(existing) => {
+                if *existing != key {
+                    let prev = *existing;
+                    *self = Self::Many(vec![prev, key]);
+                }
+            }
+            Self::Many(v) => {
+                if !v.contains(&key) {
+                    v.push(key);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &(u32, i32)) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == key {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                if let Some(pos) = v.iter().position(|k| k == key) {
+                    v.swap_remove(pos);
+                    if v.is_empty() {
+                        *self = Self::Empty;
+                    } else if v.len() == 1 {
+                        *self = Self::One(v[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u32, i32)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(k) => std::slice::from_ref(k),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
 
 use super::system_service::{MachServiceResult, SystemService};
 use crate::darwin::abi::{KernReturn, MigReturn};
@@ -45,6 +167,33 @@ const IPC_VERSION: u32 = 3;
 const SLOT_NONE: u32 = u32::MAX; // -1: instructs Libnotify to use IPC check instead of shm
 const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 
+const MAX_NOTIFY_NAME_LEN: usize = 512;
+const MAX_NAMES: usize = 4096;
+const MAX_TOKENS_PER_PID: usize = 4096;
+const MAX_TOKENS_TOTAL: usize = 32_768;
+const MAX_SUSPENDED_PIDS: usize = 1024;
+const MAX_DELIVERIES_PER_POST: usize = 1024;
+const MAX_BURST_DELIVERIES_PER_SEC: u32 = 500;
+const BURST_WINDOW: Duration = Duration::from_secs(1);
+const MAX_DIAG_LINES: u32 = 32;
+const DIAG_MIN_INTERVAL_MS: u64 = 2000;
+
+/// Compact bounded telemetry snapshot for [`NativeNotifydEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotifydStats {
+    pub names: usize,
+    pub tokens: usize,
+    pub subscribed_names: usize,
+    pub common_ports: usize,
+    pub suspended_pids: usize,
+    pub total_posts: u64,
+    pub total_deliveries: u64,
+    pub suppressed_posts: u64,
+    pub capped_deliveries: u64,
+    pub rejected_registrations: u64,
+    pub pruned_names: u64,
+}
+
 /// A pending asynchronous Mach notification to deliver to a subscribed client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotifyDelivery {
@@ -62,10 +211,15 @@ pub struct NotifydDispatchOutcome {
     pub deliveries: Vec<NotifyDelivery>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct NameEntry {
+    name: Arc<str>,
+    boot_bit: u32,
     state: u64,
     generation: u32,
+    window_start: Option<Instant>,
+    window_posts: u32,
+    subscribers: SmallSubscribers,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,44 +236,116 @@ struct TokenRegistration {
 #[derive(Debug)]
 struct NotifydState {
     next_name_id: u64,
-    name_to_id: HashMap<String, u64>,
-    id_to_name: HashMap<u64, String>,
-    entries_by_id: HashMap<u64, NameEntry>,
-    tokens: HashMap<(u32, i32), TokenRegistration>,
-    /// Inverted index from `name_id` to subscribed `(pid, token)` keys for O(1) dispatch.
-    subscribers_by_name: HashMap<u64, HashSet<(u32, i32)>>,
-    common_ports: HashMap<u32, u32>,
-    suspended_pids: HashMap<u32, bool>,
+    name_to_id: FxHashMap<Arc<str>, u64>,
+    entries_by_id: FxHashMap<u64, NameEntry>,
+    subscribed_names_count: usize,
+    tokens: FxHashMap<(u32, i32), TokenRegistration>,
+    tokens_per_pid: FxHashMap<u32, usize>,
+    common_ports: FxHashMap<u32, u32>,
+    suspended_pids: FxHashMap<u32, bool>,
+    total_posts: u64,
+    total_deliveries: u64,
+    suppressed_posts: u64,
+    capped_deliveries: u64,
+    rejected_registrations: u64,
+    pruned_names: u64,
+    start_instant: Instant,
+    last_diag_ms: u64,
 }
 
 impl Default for NotifydState {
     fn default() -> Self {
         Self {
             next_name_id: 1,
-            name_to_id: HashMap::new(),
-            id_to_name: HashMap::new(),
-            entries_by_id: HashMap::new(),
-            tokens: HashMap::new(),
-            subscribers_by_name: HashMap::new(),
-            common_ports: HashMap::new(),
-            suspended_pids: HashMap::new(),
+            name_to_id: FxHashMap::default(),
+            entries_by_id: FxHashMap::default(),
+            subscribed_names_count: 0,
+            tokens: FxHashMap::default(),
+            tokens_per_pid: FxHashMap::default(),
+            common_ports: FxHashMap::default(),
+            suspended_pids: FxHashMap::default(),
+            total_posts: 0,
+            total_deliveries: 0,
+            suppressed_posts: 0,
+            capped_deliveries: 0,
+            rejected_registrations: 0,
+            pruned_names: 0,
+            start_instant: Instant::now(),
+            last_diag_ms: 0,
         }
     }
 }
 
 impl NotifydState {
+    fn prune_name_if_unused(&mut self, name_id: u64) -> bool {
+        let should_prune = self
+            .entries_by_id
+            .get(&name_id)
+            .map(|e| e.state == 0 && e.subscribers.is_empty())
+            .unwrap_or(false);
+        if !should_prune {
+            return false;
+        }
+        if let Some(entry) = self.entries_by_id.remove(&name_id) {
+            self.name_to_id.remove(&entry.name);
+            self.pruned_names = self.pruned_names.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn sweep_unused_names(&mut self) -> usize {
+        let stale: Vec<u64> = self
+            .entries_by_id
+            .iter()
+            .filter_map(|(&nid, entry)| {
+                (entry.state == 0 && entry.subscribers.is_empty()).then_some(nid)
+            })
+            .collect();
+        let mut removed = 0usize;
+        for nid in stale {
+            if self.prune_name_if_unused(nid) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     fn get_or_create_name(&mut self, name: &str) -> u64 {
+        if name.is_empty() || name.len() > MAX_NOTIFY_NAME_LEN {
+            return 0;
+        }
         if let Some(&id) = self.name_to_id.get(name) {
             return id;
         }
+        if self.name_to_id.len() >= MAX_NAMES {
+            self.sweep_unused_names();
+            if self.name_to_id.len() >= MAX_NAMES {
+                self.rejected_registrations = self.rejected_registrations.saturating_add(1);
+                return 0;
+            }
+        }
         let id = self.next_name_id;
         self.next_name_id = self.next_name_id.wrapping_add(1).max(1);
-        self.name_to_id.insert(name.to_string(), id);
-        self.id_to_name.insert(id, name.to_string());
-        self.entries_by_id.insert(id, NameEntry::default());
+        let shared: Arc<str> = Arc::from(name);
+        let boot_bit = crate::services::locationd::match_springboard_boot_name(name).unwrap_or(0);
+        self.name_to_id.insert(Arc::clone(&shared), id);
+        self.entries_by_id.insert(
+            id,
+            NameEntry {
+                name: shared,
+                boot_bit,
+                state: 0,
+                generation: 0,
+                window_start: None,
+                window_posts: 0,
+                subscribers: SmallSubscribers::Empty,
+            },
+        );
         id
     }
 
+    #[inline]
     fn generation_of(&self, name_id: u64) -> u32 {
         self.entries_by_id
             .get(&name_id)
@@ -127,6 +353,7 @@ impl NotifydState {
             .unwrap_or(0)
     }
 
+    #[inline]
     fn state_of(&self, name_id: u64) -> u64 {
         self.entries_by_id
             .get(&name_id)
@@ -135,38 +362,73 @@ impl NotifydState {
     }
 
     fn set_state_by_id(&mut self, name_id: u64, val: u64) {
-        if let Some(entry) = self.entries_by_id.get_mut(&name_id) {
+        let should_prune = if let Some(entry) = self.entries_by_id.get_mut(&name_id) {
             entry.state = val;
+            val == 0 && entry.subscribers.is_empty()
+        } else {
+            false
+        };
+        if should_prune {
+            self.prune_name_if_unused(name_id);
         }
     }
 
-    fn register_token(&mut self, reg: TokenRegistration) {
+    fn remove_subscriber(&mut self, name_id: u64, key: &(u32, i32)) {
+        let should_prune = if let Some(entry) = self.entries_by_id.get_mut(&name_id) {
+            let was_empty = entry.subscribers.is_empty();
+            entry.subscribers.remove(key);
+            if !was_empty && entry.subscribers.is_empty() {
+                self.subscribed_names_count = self.subscribed_names_count.saturating_sub(1);
+            }
+            entry.state == 0 && entry.subscribers.is_empty()
+        } else {
+            false
+        };
+        if should_prune {
+            self.prune_name_if_unused(name_id);
+        }
+    }
+
+    fn register_token(&mut self, reg: TokenRegistration) -> bool {
+        if reg.name_id == 0 {
+            self.rejected_registrations = self.rejected_registrations.saturating_add(1);
+            return false;
+        }
         let key = (reg.pid, reg.token);
+        let is_existing = self.tokens.contains_key(&key);
+        if !is_existing {
+            let pid_count = self.tokens_per_pid.get(&reg.pid).copied().unwrap_or(0);
+            if self.tokens.len() >= MAX_TOKENS_TOTAL || pid_count >= MAX_TOKENS_PER_PID {
+                self.rejected_registrations = self.rejected_registrations.saturating_add(1);
+                return false;
+            }
+            self.tokens_per_pid.insert(reg.pid, pid_count + 1);
+        }
         if let Some(old) = self.tokens.insert(key, reg) {
             if old.name_id != reg.name_id {
-                if let Some(subs) = self.subscribers_by_name.get_mut(&old.name_id) {
-                    subs.remove(&key);
-                    if subs.is_empty() {
-                        self.subscribers_by_name.remove(&old.name_id);
-                    }
-                }
+                self.remove_subscriber(old.name_id, &key);
             }
         }
-        self.subscribers_by_name
-            .entry(reg.name_id)
-            .or_default()
-            .insert(key);
+        if let Some(entry) = self.entries_by_id.get_mut(&reg.name_id) {
+            let was_empty = entry.subscribers.is_empty();
+            entry.subscribers.insert(key);
+            if was_empty && !entry.subscribers.is_empty() {
+                self.subscribed_names_count += 1;
+            }
+        }
+        true
     }
 
     fn cancel_token(&mut self, pid: u32, token: i32) {
         let key = (pid, token);
         if let Some(old) = self.tokens.remove(&key) {
-            if let Some(subs) = self.subscribers_by_name.get_mut(&old.name_id) {
-                subs.remove(&key);
-                if subs.is_empty() {
-                    self.subscribers_by_name.remove(&old.name_id);
+            if let Some(cnt) = self.tokens_per_pid.get_mut(&pid) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.tokens_per_pid.remove(&pid);
                 }
             }
+            self.remove_subscriber(old.name_id, &key);
         }
     }
 
@@ -181,36 +443,66 @@ impl NotifydState {
             }
         });
         for (name_id, key) in removed {
-            if let Some(subs) = self.subscribers_by_name.get_mut(&name_id) {
-                subs.remove(&key);
-                if subs.is_empty() {
-                    self.subscribers_by_name.remove(&name_id);
-                }
-            }
+            self.remove_subscriber(name_id, &key);
         }
+        self.tokens_per_pid.remove(&pid);
         self.common_ports.remove(&pid);
         self.suspended_pids.remove(&pid);
     }
 
+    fn post_by_name_without_alloc(&mut self, name: &str) -> (u64, Vec<NotifyDelivery>) {
+        if let Some(&name_id) = self.name_to_id.get(name) {
+            return (name_id, self.post_by_id(name_id));
+        }
+        self.total_posts = self.total_posts.saturating_add(1);
+        crate::services::locationd::observe_native_notify_post(name);
+        (0, Vec::new())
+    }
+
     fn post_by_id(&mut self, name_id: u64) -> Vec<NotifyDelivery> {
-        if let Some(name) = self.id_to_name.get(&name_id) {
-            crate::services::locationd::observe_native_notify_post(name);
-        }
-        if let Some(entry) = self.entries_by_id.get_mut(&name_id) {
-            entry.generation = entry.generation.wrapping_add(1);
-        }
-        let Some(subs) = self.subscribers_by_name.get(&name_id) else {
+        self.total_posts = self.total_posts.saturating_add(1);
+        let Some(entry) = self.entries_by_id.get_mut(&name_id) else {
             return Vec::new();
         };
-        let mut deliveries = Vec::with_capacity(subs.len());
+        if entry.boot_bit != 0 {
+            crate::services::locationd::record_springboard_boot_bit(entry.boot_bit);
+        }
+        entry.generation = entry.generation.wrapping_add(1);
+        let now = Instant::now();
+        let throttled = match entry.window_start {
+            Some(start) if now.duration_since(start) < BURST_WINDOW => {
+                entry.window_posts = entry.window_posts.saturating_add(1);
+                entry.window_posts > MAX_BURST_DELIVERIES_PER_SEC
+            }
+            _ => {
+                entry.window_start = Some(now);
+                entry.window_posts = 1;
+                false
+            }
+        };
+        if throttled {
+            self.suppressed_posts = self.suppressed_posts.saturating_add(1);
+            return Vec::new();
+        }
+        if entry.subscribers.is_empty() {
+            return Vec::new();
+        }
+        let subs = entry.subscribers.as_slice();
+        let cap = subs.len().min(MAX_DELIVERIES_PER_POST);
+        let mut deliveries = Vec::with_capacity(cap);
+        let has_suspended = !self.suspended_pids.is_empty();
         for key in subs {
+            if deliveries.len() >= MAX_DELIVERIES_PER_POST {
+                self.capped_deliveries = self.capped_deliveries.saturating_add(1);
+                break;
+            }
             let Some(reg) = self.tokens.get(key) else {
                 continue;
             };
             if reg.target_port == 0 || reg.suspended {
                 continue;
             }
-            if self.suspended_pids.get(&reg.pid).copied().unwrap_or(false) {
+            if has_suspended && self.suspended_pids.get(&reg.pid).copied().unwrap_or(false) {
                 continue;
             }
             deliveries.push(NotifyDelivery {
@@ -219,7 +511,47 @@ impl NotifydState {
                 token: reg.token,
             });
         }
+        self.total_deliveries = self.total_deliveries.saturating_add(deliveries.len() as u64);
         deliveries
+    }
+
+    fn stats(&self) -> NotifydStats {
+        NotifydStats {
+            names: self.name_to_id.len(),
+            tokens: self.tokens.len(),
+            subscribed_names: self.subscribed_names_count,
+            common_ports: self.common_ports.len(),
+            suspended_pids: self.suspended_pids.len(),
+            total_posts: self.total_posts,
+            total_deliveries: self.total_deliveries,
+            suppressed_posts: self.suppressed_posts,
+            capped_deliveries: self.capped_deliveries,
+            rejected_registrations: self.rejected_registrations,
+            pruned_names: self.pruned_names,
+        }
+    }
+
+    fn maybe_format_diag(&mut self, force: bool) -> Option<String> {
+        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
+        if !force && elapsed_ms.saturating_sub(self.last_diag_ms) < DIAG_MIN_INTERVAL_MS {
+            return None;
+        }
+        self.last_diag_ms = elapsed_ms;
+        let s = self.stats();
+        Some(format!(
+            "[native-notifyd] names={} subs={} tokens={} common_ports={} susp_pids={} posts={} deliveries={} suppressed={} capped={} rejected={} pruned={}",
+            s.names,
+            s.subscribed_names,
+            s.tokens,
+            s.common_ports,
+            s.suspended_pids,
+            s.total_posts,
+            s.total_deliveries,
+            s.suppressed_posts,
+            s.capped_deliveries,
+            s.rejected_registrations,
+            s.pruned_names
+        ))
     }
 }
 
@@ -232,7 +564,9 @@ impl NotifydState {
 /// `notify_set_state`) with O(1) in-memory dispatch.
 #[derive(Debug, Default)]
 pub struct NativeNotifydEngine {
-    state: Mutex<NotifydState>,
+    state: RwLock<NotifydState>,
+    diag_lines: AtomicU32,
+    req_count: AtomicU64,
 }
 
 impl NativeNotifydEngine {
@@ -240,18 +574,66 @@ impl NativeNotifydEngine {
         Self::default()
     }
 
+    /// Snapshot bounded runtime counters for diagnostics and regression tests.
+    pub fn stats(&self) -> NotifydStats {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.stats()
+    }
+
+    /// Format a single-line bounded diagnostic summary of internal table sizes and counters.
+    pub fn summary_line(&self) -> String {
+        let s = self.stats();
+        format!(
+            "[native-notifyd] names={} subs={} tokens={} common_ports={} susp_pids={} posts={} deliveries={} suppressed={} capped={} rejected={} pruned={}",
+            s.names,
+            s.subscribed_names,
+            s.tokens,
+            s.common_ports,
+            s.suspended_pids,
+            s.total_posts,
+            s.total_deliveries,
+            s.suppressed_posts,
+            s.capped_deliveries,
+            s.rejected_registrations,
+            s.pruned_names
+        )
+    }
+
+    fn maybe_emit_diag(&self, force: bool) {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *TRACE.get_or_init(|| std::env::var_os("HM_TRACE_NOTIFYD").is_some());
+        if !force && !trace {
+            return;
+        }
+        if self.diag_lines.load(Ordering::Relaxed) >= MAX_DIAG_LINES {
+            return;
+        }
+        let line = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.maybe_format_diag(false)
+        };
+        if let Some(msg) = line {
+            if self.diag_lines.fetch_add(1, Ordering::Relaxed) < MAX_DIAG_LINES {
+                eprintln!("{msg}");
+            }
+        }
+    }
+
     /// Clean up all notification subscriptions and common port state when a
     /// virtual process exits.
     pub fn unregister_pid(&self, pid: u32) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.unregister_pid(pid);
     }
 
     /// Host-originated `notify_set_state` + `notify_post` for `name` (used by the native
     /// `locationd` replacement). Returns the Mach wakeups to deliver to subscribers.
     pub fn host_set_state_and_post(&self, name: &str, value: u64) -> Vec<NotifyDelivery> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let id = st.get_or_create_name(name);
+        if id == 0 {
+            return Vec::new();
+        }
         st.set_state_by_id(id, value);
         st.post_by_id(id)
     }
@@ -294,10 +676,15 @@ impl NativeNotifydEngine {
     }
 
     /// Parse a MIG inline `c_string[*:512]` (`notify_name`) starting at `off`
-    /// (right after NDR). Returns `(name, next_aligned_offset)`.
-    fn parse_mig_cstring(buf: &[u8], off: usize) -> Option<(String, usize)> {
+    /// (right after NDR). Returns `(name, next_aligned_offset)` without heap
+    /// allocation for valid UTF-8 names.
+    #[inline]
+    fn parse_mig_cstring(buf: &[u8], off: usize) -> Option<(Cow<'_, str>, usize)> {
         let _str_off = word(buf, off)? as usize;
         let count = word(buf, off + 4)? as usize;
+        if count > MAX_NOTIFY_NAME_LEN + 1 {
+            return None;
+        }
         let data_start = off.checked_add(8)?;
         let data_end = data_start.checked_add(count)?;
         let raw = buf.get(data_start..data_end)?;
@@ -305,7 +692,10 @@ impl NativeNotifydEngine {
             Some(pos) => &raw[..pos],
             None => raw,
         };
-        let name = String::from_utf8_lossy(nul_trimmed).into_owned();
+        if nul_trimmed.is_empty() || nul_trimmed.len() > MAX_NOTIFY_NAME_LEN {
+            return None;
+        }
+        let name = String::from_utf8_lossy(nul_trimmed);
         let aligned = (data_end + 3) & !3;
         Some((name, aligned))
     }
@@ -360,6 +750,8 @@ impl NativeNotifydEngine {
         let Some(id) = word(request, 20) else {
             return outcome;
         };
+        let mut hit_limit = false;
+        let _req_no = self.req_count.fetch_add(1, Ordering::Relaxed);
         let complex = (request_bits & 0x8000_0000) != 0;
         let disp = if reply_port != 0 {
             Self::reply_disposition(request_bits)
@@ -393,15 +785,23 @@ impl NativeNotifydEngine {
             ROUTINE_GENERATE_COMMON_PORT => {
                 if let Some(d) = disp {
                     let port = {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let existing = st.common_ports.get(&sender.pid).copied().unwrap_or(0);
+                        let existing = {
+                            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                            st.common_ports.get(&sender.pid).copied().unwrap_or(0)
+                        };
                         if existing != 0 && sender.ports.has_receive(existing) {
                             existing
-                        } else if let Ok(p) = sender.ports.construct(0) {
-                            st.common_ports.insert(sender.pid, p);
-                            p
                         } else {
-                            0
+                            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                            let existing = st.common_ports.get(&sender.pid).copied().unwrap_or(0);
+                            if existing != 0 && sender.ports.has_receive(existing) {
+                                existing
+                            } else if let Ok(p) = sender.ports.construct(0) {
+                                st.common_ports.insert(sender.pid, p);
+                                p
+                            } else {
+                                0
+                            }
                         }
                     };
                     if port != 0 {
@@ -421,18 +821,20 @@ impl NativeNotifydEngine {
             ROUTINE_REGISTER_COMMON_PORT => {
                 if let Some((name, next)) = Self::parse_mig_cstring(request, body_after_ndr) {
                     let token = word(request, next).unwrap_or(0) as i32;
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     let name_id = st.get_or_create_name(&name);
                     let gen = st.generation_of(name_id);
                     let common_port = st.common_ports.get(&sender.pid).copied().unwrap_or(0);
-                    st.register_token(TokenRegistration {
+                    if !st.register_token(TokenRegistration {
                         pid: sender.pid,
                         token,
                         name_id,
                         target_port: common_port,
                         last_seen_gen: gen,
                         suspended: false,
-                    });
+                    }) {
+                        hit_limit = true;
+                    }
                 }
             }
 
@@ -444,17 +846,19 @@ impl NativeNotifydEngine {
                 };
                 if let Some((name, next)) = Self::parse_mig_cstring(request, body_after_ndr) {
                     let token = word(request, next).unwrap_or(0) as i32;
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     let name_id = st.get_or_create_name(&name);
                     let gen = st.generation_of(name_id);
-                    st.register_token(TokenRegistration {
+                    if !st.register_token(TokenRegistration {
                         pid: sender.pid,
                         token,
                         name_id,
                         target_port,
                         last_seen_gen: gen,
                         suspended: false,
-                    });
+                    }) {
+                        hit_limit = true;
+                    }
                 }
             }
 
@@ -464,19 +868,33 @@ impl NativeNotifydEngine {
                         let token = word(request, next).unwrap_or(0) as i32;
                         let port = sender.ports.construct(0).unwrap_or(0);
                         if port != 0 {
-                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            let name_id = st.get_or_create_name(&name);
-                            let gen = st.generation_of(name_id);
-                            st.register_token(TokenRegistration {
-                                pid: sender.pid,
-                                token,
-                                name_id,
-                                target_port: port,
-                                last_seen_gen: gen,
-                                suspended: false,
-                            });
-                            outcome.reply =
-                                Some(Self::make_port_reply(reply_port, d, id, port, 0));
+                            let ok = {
+                                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                                let name_id = st.get_or_create_name(&name);
+                                let gen = st.generation_of(name_id);
+                                st.register_token(TokenRegistration {
+                                    pid: sender.pid,
+                                    token,
+                                    name_id,
+                                    target_port: port,
+                                    last_seen_gen: gen,
+                                    suspended: false,
+                                })
+                            };
+                            if ok {
+                                outcome.reply =
+                                    Some(Self::make_port_reply(reply_port, d, id, port, 0));
+                            } else {
+                                sender.ports.discard_unpublished(port);
+                                hit_limit = true;
+                                outcome.reply = Some(Self::make_simple_reply(
+                                    reply_port,
+                                    d,
+                                    id,
+                                    36,
+                                    MigReturn::ServerDied.as_i32(),
+                                ));
+                            }
                         } else {
                             outcome.reply = Some(Self::make_simple_reply(
                                 reply_port,
@@ -501,17 +919,19 @@ impl NativeNotifydEngine {
             ROUTINE_REGISTER_PLAIN_2 | ROUTINE_REGISTER_SIGNAL_2 | ROUTINE_REGISTER_FD_2 => {
                 if let Some((name, next)) = Self::parse_mig_cstring(request, body_after_ndr) {
                     let token = word(request, next).unwrap_or(0) as i32;
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     let name_id = st.get_or_create_name(&name);
                     let gen = st.generation_of(name_id);
-                    st.register_token(TokenRegistration {
+                    if !st.register_token(TokenRegistration {
                         pid: sender.pid,
                         token,
                         name_id,
                         target_port: 0,
                         last_seen_gen: gen,
                         suspended: false,
-                    });
+                    }) {
+                        hit_limit = true;
+                    }
                 }
             }
 
@@ -519,24 +939,30 @@ impl NativeNotifydEngine {
                 if let Some(d) = disp {
                     if let Some((name, next)) = Self::parse_mig_cstring(request, body_after_ndr) {
                         let token = word(request, next).unwrap_or(0) as i32;
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let name_id = st.get_or_create_name(&name);
-                        let gen = st.generation_of(name_id);
-                        st.register_token(TokenRegistration {
-                            pid: sender.pid,
-                            token,
-                            name_id,
-                            target_port: 0,
-                            // Force first notify_check() to report 1 just like Libnotify expects.
-                            last_seen_gen: gen.wrapping_sub(1),
-                            suspended: false,
-                        });
+                        let (name_id, ok) = {
+                            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                            let name_id = st.get_or_create_name(&name);
+                            let gen = st.generation_of(name_id);
+                            let ok = st.register_token(TokenRegistration {
+                                pid: sender.pid,
+                                token,
+                                name_id,
+                                target_port: 0,
+                                // Force first notify_check() to report 1 just like Libnotify expects.
+                                last_seen_gen: gen.wrapping_sub(1),
+                                suspended: false,
+                            });
+                            (name_id, ok)
+                        };
+                        if !ok {
+                            hit_limit = true;
+                        }
                         // Reply: Head(24) + NDR(8) + RetCode(4) + size(4) + slot(4) + name_id(8) + status(4) = 56
                         let mut reply = Self::make_simple_reply(reply_port, d, id, 56, 0);
                         put(&mut reply, 36, 0); // size
                         put(&mut reply, 40, SLOT_NONE); // slot = -1 (no shm)
-                        Self::write_u64(&mut reply, 44, name_id);
-                        put(&mut reply, 52, 0); // status = NOTIFY_STATUS_OK
+                        Self::write_u64(&mut reply, 44, if ok { name_id } else { 0 });
+                        put(&mut reply, 52, if ok { 0 } else { 1 }); // status = OK / FAILED
                         outcome.reply = Some(reply);
                     } else {
                         outcome.reply = Some(Self::make_simple_reply(
@@ -553,16 +979,33 @@ impl NativeNotifydEngine {
             ROUTINE_CHECK => {
                 if let Some(d) = disp {
                     let token = word(request, body_after_ndr).unwrap_or(0) as i32;
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let changed = if let Some(reg) = st.tokens.get(&(sender.pid, token)).copied() {
-                        let cur_gen = st.generation_of(reg.name_id);
-                        let diff = cur_gen != reg.last_seen_gen;
-                        if let Some(mut_reg) = st.tokens.get_mut(&(sender.pid, token)) {
-                            mut_reg.last_seen_gen = cur_gen;
+                    let changed = {
+                        // Fast read path: if generation hasn't changed, avoid write lock!
+                        let fast_unchanged = {
+                            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                            match st.tokens.get(&(sender.pid, token)) {
+                                Some(reg) => st.generation_of(reg.name_id) == reg.last_seen_gen,
+                                None => true,
+                            }
+                        };
+                        if fast_unchanged {
+                            0u32
+                        } else {
+                            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                            let st_ref = &mut *st;
+                            if let Some(mut_reg) = st_ref.tokens.get_mut(&(sender.pid, token)) {
+                                let cur_gen = st_ref
+                                    .entries_by_id
+                                    .get(&mut_reg.name_id)
+                                    .map(|e| e.generation)
+                                    .unwrap_or(0);
+                                let diff = cur_gen != mut_reg.last_seen_gen;
+                                mut_reg.last_seen_gen = cur_gen;
+                                u32::from(diff)
+                            } else {
+                                0u32
+                            }
                         }
-                        if diff { 1u32 } else { 0u32 }
-                    } else {
-                        0u32
                     };
                     // Reply: Head(24) + NDR(8) + RetCode(4) + check(4) + status(4) = 44
                     let mut reply = Self::make_simple_reply(reply_port, d, id, 44, 0);
@@ -575,10 +1018,13 @@ impl NativeNotifydEngine {
             ROUTINE_POST_2 => {
                 let (name_id, deliveries) =
                     if let Some((name, _)) = Self::parse_mig_cstring(request, body_after_ndr) {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let nid = st.get_or_create_name(&name);
-                        let deliv = st.post_by_id(nid);
-                        (nid, deliv)
+                        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                        let prev_suppressed = st.suppressed_posts;
+                        let res = st.post_by_name_without_alloc(&name);
+                        if st.suppressed_posts > prev_suppressed {
+                            hit_limit = true;
+                        }
+                        res
                     } else {
                         (0, Vec::new())
                     };
@@ -594,23 +1040,31 @@ impl NativeNotifydEngine {
 
             ROUTINE_POST_3 => {
                 if let Some(name_id) = Self::read_u64(request, body_after_ndr) {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    let prev_suppressed = st.suppressed_posts;
                     outcome.deliveries = st.post_by_id(name_id);
+                    if st.suppressed_posts > prev_suppressed {
+                        hit_limit = true;
+                    }
                 }
             }
 
             ROUTINE_POST_4 | ROUTINE_FILTERED_POST => {
                 if let Some((name, _)) = Self::parse_mig_cstring(request, body_after_ndr) {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let nid = st.get_or_create_name(&name);
-                    outcome.deliveries = st.post_by_id(nid);
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    let prev_suppressed = st.suppressed_posts;
+                    let (_, deliveries) = st.post_by_name_without_alloc(&name);
+                    outcome.deliveries = deliveries;
+                    if st.suppressed_posts > prev_suppressed {
+                        hit_limit = true;
+                    }
                 }
             }
 
             ROUTINE_GET_STATE => {
                 if let Some(d) = disp {
                     let token = word(request, body_after_ndr).unwrap_or(0) as i32;
-                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     let val = st
                         .tokens
                         .get(&(sender.pid, token))
@@ -627,7 +1081,7 @@ impl NativeNotifydEngine {
             ROUTINE_GET_STATE_2 => {
                 if let Some(d) = disp {
                     let name_id = Self::read_u64(request, body_after_ndr).unwrap_or(0);
-                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     let val = st.state_of(name_id);
                     let mut reply = Self::make_simple_reply(reply_port, d, id, 48, 0);
                     Self::write_u64(&mut reply, 36, val);
@@ -639,7 +1093,7 @@ impl NativeNotifydEngine {
             ROUTINE_GET_STATE_3 => {
                 if let Some(d) = disp {
                     let token = word(request, body_after_ndr).unwrap_or(0) as i32;
-                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     let (val, nid) = st
                         .tokens
                         .get(&(sender.pid, token))
@@ -659,7 +1113,7 @@ impl NativeNotifydEngine {
                     Self::read_u64(request, body_after_ndr),
                     Self::read_u64(request, body_after_ndr + 8),
                 ) {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     st.set_state_by_id(name_id, val);
                 }
             }
@@ -668,7 +1122,7 @@ impl NativeNotifydEngine {
                 let token = word(request, body_after_ndr).unwrap_or(0) as i32;
                 let val = Self::read_u64(request, body_after_ndr + 4).unwrap_or(0);
                 let nid = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(reg) = st.tokens.get(&(sender.pid, token)).copied() {
                         st.set_state_by_id(reg.name_id, val);
                         reg.name_id
@@ -687,14 +1141,14 @@ impl NativeNotifydEngine {
 
             ROUTINE_CANCEL_2 => {
                 let token = word(request, body_after_ndr).unwrap_or(0) as i32;
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                 st.cancel_token(sender.pid, token);
             }
 
             ROUTINE_SUSPEND => {
                 let token = word(request, body_after_ndr).unwrap_or(0) as i32;
                 {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(reg) = st.tokens.get_mut(&(sender.pid, token)) {
                         reg.suspended = true;
                     }
@@ -709,7 +1163,7 @@ impl NativeNotifydEngine {
             ROUTINE_RESUME => {
                 let token = word(request, body_after_ndr).unwrap_or(0) as i32;
                 {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(reg) = st.tokens.get_mut(&(sender.pid, token)) {
                         reg.suspended = false;
                     }
@@ -723,13 +1177,19 @@ impl NativeNotifydEngine {
 
             ROUTINE_SUSPEND_PID => {
                 let pid = word(request, body_after_ndr).unwrap_or(sender.pid);
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.suspended_pids.insert(pid, true);
+                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                if st.suspended_pids.contains_key(&pid)
+                    || st.suspended_pids.len() < MAX_SUSPENDED_PIDS
+                {
+                    st.suspended_pids.insert(pid, true);
+                } else {
+                    hit_limit = true;
+                }
             }
 
             ROUTINE_RESUME_PID => {
                 let pid = word(request, body_after_ndr).unwrap_or(sender.pid);
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                 st.suspended_pids.remove(&pid);
             }
 
@@ -739,10 +1199,10 @@ impl NativeNotifydEngine {
                 } else {
                     0
                 };
-                let name_id =
+                let (name_id, ok) =
                     if let Some((name, next)) = Self::parse_mig_cstring(request, body_after_ndr) {
                         let token = word(request, next).unwrap_or(0) as i32;
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                         let nid = st.get_or_create_name(&name);
                         let gen = st.generation_of(nid);
                         let port = if target_port != 0 {
@@ -750,7 +1210,7 @@ impl NativeNotifydEngine {
                         } else {
                             st.common_ports.get(&sender.pid).copied().unwrap_or(0)
                         };
-                        st.register_token(TokenRegistration {
+                        let ok = st.register_token(TokenRegistration {
                             pid: sender.pid,
                             token,
                             name_id: nid,
@@ -758,16 +1218,19 @@ impl NativeNotifydEngine {
                             last_seen_gen: gen,
                             suspended: false,
                         });
-                        nid
+                        if !ok {
+                            hit_limit = true;
+                        }
+                        (nid, ok)
                     } else {
-                        0
+                        (0, false)
                     };
                 if let Some(d) = disp {
                     // Reply: Head(24) + NDR(8) + RetCode(4) + new_slot(4) + new_name_id(8) + status(4) = 52
                     let mut reply = Self::make_simple_reply(reply_port, d, id, 52, 0);
                     put(&mut reply, 36, SLOT_NONE);
-                    Self::write_u64(&mut reply, 40, name_id);
-                    put(&mut reply, 48, 0);
+                    Self::write_u64(&mut reply, 40, if ok { name_id } else { 0 });
+                    put(&mut reply, 48, if ok { 0 } else { 1 });
                     outcome.reply = Some(reply);
                 }
             }
@@ -795,6 +1258,7 @@ impl NativeNotifydEngine {
             }
         }
 
+        self.maybe_emit_diag(hit_limit);
         outcome
     }
 }
@@ -1027,5 +1491,100 @@ mod tests {
         assert_eq!(engine.handle_mig(&proc_b, &post_beta).deliveries.len(), 1);
         engine.unregister_pid(101);
         assert!(engine.handle_mig(&proc_b, &post_beta).deliveries.is_empty());
+        assert_eq!(engine.stats().names, 0);
+        assert_eq!(engine.stats().pruned_names, 2);
+    }
+
+    #[test]
+    fn unsubscribed_posts_do_not_allocate_and_state_survives_cancel() {
+        let engine = NativeNotifydEngine::new();
+        let proc_a = Process::new(201, 1, 201);
+
+        // Posting 200 unique unsubscribed names allocates zero entries.
+        for i in 0..200 {
+            let name = format!("com.test.ephemeral.{i}");
+            let post_req = build_mig_cstring_req(ROUTINE_POST_4, 0, &name, &[]);
+            assert!(engine.handle_mig(&proc_a, &post_req).deliveries.is_empty());
+        }
+        assert_eq!(engine.stats().names, 0);
+        assert_eq!(engine.stats().total_posts, 200);
+
+        // Register, set nonzero state, then cancel -> name is preserved for state.
+        let rp = proc_a.ports.construct(0).unwrap();
+        let reg_req = build_mig_cstring_req(ROUTINE_REGISTER_CHECK_2, rp, "com.test.stateful", &[9]);
+        let reg_reply = engine.handle_mig(&proc_a, &reg_req).reply.unwrap();
+        let nid = NativeNotifydEngine::read_u64(&reg_reply, 44).unwrap();
+        assert_ne!(nid, 0);
+
+        let mut set_req = vec![0u8; 48];
+        put(&mut set_req, 0, 0x1513);
+        put(&mut set_req, 4, 48);
+        put(&mut set_req, 12, rp);
+        put(&mut set_req, 20, ROUTINE_SET_STATE_3);
+        set_req[24..32].copy_from_slice(&NDR);
+        put(&mut set_req, 32, 9);
+        NativeNotifydEngine::write_u64(&mut set_req, 36, 77);
+        let _ = engine.handle_mig(&proc_a, &set_req);
+
+        let mut cancel_req = vec![0u8; 36];
+        put(&mut cancel_req, 0, 0x0013);
+        put(&mut cancel_req, 4, 36);
+        put(&mut cancel_req, 20, ROUTINE_CANCEL_2);
+        cancel_req[24..32].copy_from_slice(&NDR);
+        put(&mut cancel_req, 32, 9);
+        engine.handle_mig(&proc_a, &cancel_req);
+        assert_eq!(engine.stats().tokens, 0);
+        assert_eq!(engine.stats().names, 1);
+
+        // Clearing state back to 0 prunes the unused name.
+        let mut clear_req = vec![0u8; 48];
+        put(&mut clear_req, 0, 0x0013);
+        put(&mut clear_req, 4, 48);
+        put(&mut clear_req, 20, ROUTINE_SET_STATE_2);
+        clear_req[24..32].copy_from_slice(&NDR);
+        NativeNotifydEngine::write_u64(&mut clear_req, 32, nid);
+        NativeNotifydEngine::write_u64(&mut clear_req, 40, 0);
+        engine.handle_mig(&proc_a, &clear_req);
+        assert_eq!(engine.stats().names, 0);
+    }
+
+    #[test]
+    fn burst_suppression_caps_wakeup_storm_and_updates_generation() {
+        let engine = NativeNotifydEngine::new();
+        let proc_sub = Process::new(301, 1, 301);
+
+        let rp = proc_sub.ports.construct(0).unwrap();
+        let mut gen_req = vec![0u8; 24];
+        put(&mut gen_req, 0, 0x1513);
+        put(&mut gen_req, 4, 24);
+        put(&mut gen_req, 12, rp);
+        put(&mut gen_req, 20, ROUTINE_GENERATE_COMMON_PORT);
+        assert!(engine.handle_mig(&proc_sub, &gen_req).reply.is_some());
+
+        let reg_req = build_mig_cstring_req(ROUTINE_REGISTER_COMMON_PORT, 0, "com.test.storm", &[5]);
+        engine.handle_mig(&proc_sub, &reg_req);
+
+        let post_req = build_mig_cstring_req(ROUTINE_POST_4, 0, "com.test.storm", &[]);
+        let mut delivered = 0usize;
+        for _ in 0..(MAX_BURST_DELIVERIES_PER_SEC as usize + 50) {
+            delivered += engine.handle_mig(&proc_sub, &post_req).deliveries.len();
+        }
+        assert_eq!(delivered, MAX_BURST_DELIVERIES_PER_SEC as usize);
+        let stats = engine.stats();
+        assert_eq!(stats.suppressed_posts, 50);
+        assert!(engine.summary_line().contains("suppressed=50"));
+
+        // Oversized names (>512 bytes) and empty names are rejected cleanly.
+        let huge = "a".repeat(MAX_NOTIFY_NAME_LEN + 8);
+        assert!(NativeNotifydEngine::parse_mig_cstring(
+            &build_mig_cstring_req(ROUTINE_POST_4, 0, &huge, &[]),
+            32
+        )
+        .is_none());
+        assert!(NativeNotifydEngine::parse_mig_cstring(
+            &build_mig_cstring_req(ROUTINE_POST_4, 0, "", &[]),
+            32
+        )
+        .is_none());
     }
 }
