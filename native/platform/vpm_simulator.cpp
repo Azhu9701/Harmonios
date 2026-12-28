@@ -20,6 +20,7 @@
 #include "mem_probe.h"
 #include "objc_aot.h"
 #include "rootfs_pack.h"
+#include "system_library_name.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -133,6 +134,11 @@ bool hm_metal_objc_swapchain_is_landscape();
 }
 
 namespace {
+bool IsTvLauncher(const std::string &name)
+{
+    return name.find("PineBoard") != std::string::npos ||
+           name.find("BreadBoard") != std::string::npos;
+}
 
 struct SpawnJob {
     uint32_t pid = 0;
@@ -1723,14 +1729,7 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
         return it->second;
     }
     const char *envSlot = std::getenv("HM_VM_SLOT");
-    const bool hasSlot = envSlot && envSlot[0];
-    const bool isSysBinary = soname.rfind("libhm_sys_", 0) == 0;
-    std::string effectiveSoname = soname;
-    if (hasSlot && isSysBinary && soname[0] != '/') {
-        // Secondary VM instance: map `libhm_sys_<name>.so` -> `libhm_<slot>_sys_<name>.so`
-        // so it lives alongside primary `libhm_sys_*.so` in flat `libs/arm64/` with zero collision.
-        effectiveSoname = std::string("libhm_") + envSlot + "_sys_" + soname.substr(10);
-    }
+    const std::string effectiveSoname = hm::SystemLibraryName(soname, envSlot);
     void *h = dlopen(effectiveSoname.c_str(), flags);
     if (!h && effectiveSoname[0] != '/') {
         const char *prefixes[] = {
@@ -1958,7 +1957,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 e.find("/Bundle/Application/") != std::string::npos;
             if (!inApps) return false;
             if (e.find("SpringBoard") != std::string::npos ||
-                e.find("Carousel") != std::string::npos ||
+                (e.find("Carousel") != std::string::npos || IsTvLauncher(e)) ||
                 e.find("AssistiveTouch") != std::string::npos ||
                 e.find("InputUI") != std::string::npos ||
                 e.find("Spotlight") != std::string::npos ||
@@ -2151,6 +2150,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 !isXpcProxy &&
                 (job.guestExecutable.find(".app/") != std::string::npos) &&
                 (job.guestExecutable.find(".appex/") == std::string::npos) &&
+                !IsTvLauncher(job.guestExecutable) &&
                 (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
                 (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
                 (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
@@ -2184,6 +2184,12 @@ void RunVirtualProcessThread(SpawnJob job)
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
             if (rssMb > 3800) {
+                // Reclaim clean file-backed pages before killing live wallpaper/widget hosts.
+                (void)HmDataPager::ReclaimRssEmergency(2900);
+                rssMb = HmDataPager::CurrentVmRssMb();
+            }
+            const uint64_t availMb = rssMb > 3800 ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
+            if (rssMb > 3800) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2206,7 +2212,17 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
+                        const bool isWallpaperOrWidget =
+                            rec.executable.find("PosterBoard") != std::string::npos ||
+                            rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
+                            rec.executable.find("Poster.appex") != std::string::npos ||
+                            rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                            rec.executable.find("Widget.appex") != std::string::npos ||
+                            rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                        if (isWallpaperOrWidget && availMb >= 768) {
+                            continue;
+                        }
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
                         } else if (rssMb > 4000 &&
@@ -2391,7 +2407,7 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         const bool isSpringBoard =
             job.guestExecutable.find("SpringBoard") != std::string::npos ||
-            job.guestExecutable.find("Carousel") != std::string::npos;
+            job.guestExecutable.find("Carousel") != std::string::npos || IsTvLauncher(job.guestExecutable);
         const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
@@ -2462,7 +2478,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.guestExecutable.find("PosterBoard") != std::string::npos ||
                 (isXpcProxy && (
                     arg1.find("SpringBoard") != std::string::npos ||
-                    arg1.find("Carousel") != std::string::npos ||
+                    (arg1.find("Carousel") != std::string::npos || IsTvLauncher(arg1)) ||
                     arg1.find("backboardd") != std::string::npos ||
                     arg1.find("assistivetouchd") != std::string::npos ||
                     arg1.find("runningboardd") != std::string::npos ||
@@ -2760,6 +2776,7 @@ void RunVirtualProcessThread(SpawnJob job)
                             e.find(".appex/") == std::string::npos &&
                             (e.find("/Applications/") != std::string::npos ||
                              e.find("/Bundle/Application/") != std::string::npos) &&
+                            !IsTvLauncher(e) &&
                             e.find("SpringBoard") == std::string::npos &&
                             e.find("AssistiveTouch") == std::string::npos &&
                             e.find("InputUI") == std::string::npos &&
@@ -3162,9 +3179,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             const uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
             const uint32_t earlyPanelPpi = sim.config.ppi ? sim.config.ppi : 458;
             const uint32_t earlyPanelHz = sim.config.refreshHz ? sim.config.refreshHz : 120;
-            // Seed active panel geometry before `hm_vpm_prune_uncompiled_launchd_jobs`
-            // runs `seed_simulator_boot_preferences`, so `.mg_cache_mode_v1` reflects
-            // the actual device resolution instead of the default 1284x2778@3x.
+            // Seed active panel geometry AND renderScale from features.json BEFORE
+            // `hm_vpm_prune_uncompiled_launchd_jobs` runs `seed_simulator_boot_preferences`,
+            // so `.mg_cache_mode_v1` reflects the actual scaled resolution and `@2x`/`@3x`
+            // backing scale instead of defaulting to 1.0x @3x.
             hm_iokit_set_root_and_panel(
                 sim.config.iosRoot.c_str(),
                 sim.config.iosRoot.size(),
@@ -3172,6 +3190,20 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 earlyPanelH,
                 earlyPanelPpi,
                 earlyPanelHz);
+            {
+                float earlyRenderScale = 0.0f;
+                std::ifstream featCfg(sim.config.iosRoot + "/System/Library/Caches/harmonios/features.json");
+                if (featCfg.is_open()) {
+                    std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                    earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
+                }
+                if ((earlyPanelW <= 512 && earlyPanelH <= 512) ||
+                    (earlyPanelW == 1398 && earlyPanelH == 2034) ||
+                    (earlyPanelW == 2853 && earlyPanelH == 2007)) {
+                    earlyRenderScale = 1.0f;
+                }
+                hm_sim_set_display_render_scale(earlyRenderScale);
+            }
             const uint32_t prunedJobs = hm_vpm_prune_uncompiled_launchd_jobs(sim.config.iosRoot.c_str());
             if (prunedJobs > 0) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -3297,7 +3329,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
             }
         }
-        if (panelW <= 512 && panelH <= 512) {
+        if ((panelW <= 512 && panelH <= 512) ||
+            (panelW == 1398 && panelH == 2034) ||
+            (panelW == 2853 && panelH == 2007)) {
             renderScale = 1.0f;
         }
         hm_sim_set_display_render_scale(renderScale);
@@ -3329,7 +3363,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 #if defined(__linux__) || defined(__OHOS__)
             prctl(PR_SET_NAME, "hm:vk_prewarm", 0, 0, 0);
 #endif
-            (void)hm_metal_objc_device_create();
+            if (auto device = hm_metal_objc_device_create()) {
+                hm_metal_objc_device_release(device);
+            }
         }).detach();
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
@@ -3350,6 +3386,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
                 if ((round <= 20 || (round % 4) == 0) && !HmDataPager::IsInInteractionQuietWindow()) {
                     HmDataPager::LogGlobalMemStats(round, liveCount);
+                    char stats[320] {};
+                    if (hm_metal_pipeline_report(stats, sizeof(stats))) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "SimPipeline %{public}s", stats);
+                    }
                 }
 
                 // Generic VPM Lifecycle Manager sweep:
@@ -3360,7 +3401,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     uint64_t fileMb = 0;
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
-                    const uint64_t availMb = hm::vpm::FileDominatedRss(rssMb, fileMb, vmas)
+                    const uint64_t availMb =
+                        (rssMb >= 3400 || hm::vpm::FileDominatedRss(rssMb, fileMb, vmas))
                         ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
@@ -3450,9 +3492,17 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 if (age < kGraceNs) continue;
                                 if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                                 if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    const bool isWallpaperOrWidgetAppex =
+                                        rec.executable.find("Poster.appex") != std::string::npos ||
+                                        rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                                        rec.executable.find("Widget.appex") != std::string::npos ||
+                                        rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                                    if (isWallpaperOrWidgetAppex && vmas < 50000 && availMb >= 768) {
+                                        continue;
+                                    }
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
                                            (rssMb >= hm::vpm::kBackgroundRssMb ||
@@ -3468,6 +3518,14 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
                                             rec.executable.find("ClockAngel") != std::string::npos)) {
+                                    // VmRSS is mostly reclaimable file-backed cache; do not kill active
+                                    // wallpaper/widget hosts during boot unless host MemAvail is genuinely low.
+                                    const bool isWallpaperOrWidgetHost =
+                                        rec.executable.find("PosterBoard") != std::string::npos ||
+                                        rec.executable.find("WidgetRenderer_Default") != std::string::npos;
+                                    if (isWallpaperOrWidgetHost && vmas < 50000 && availMb >= 1024) {
+                                        continue;
+                                    }
                                     cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
                                 }
                             }
@@ -3494,13 +3552,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const bool interesting =
                         (round > 20)
                             ? (rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                pid == s.foregroundAppPid)
                             : (rec.executable.find("/launchd") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("PosterBoard") != std::string::npos ||
                                rec.executable.find("/dasd") != std::string::npos ||
                                rec.executable.find("/configd") != std::string::npos ||
