@@ -27,6 +27,12 @@ static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Adaptive
 static_assert(EvaluateReclaimPlan(2650, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 3);
 static_assert(EvaluateReclaimPlan(2950, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 1);
 
+static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Cold, 8, 4, 2500).budgetMb == 8);
+static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Pageout, 8, 4, 2500).budgetMb == 8);
+static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4, 2000).budgetMb == 192);
+static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4, 2500).budgetMb == 96);
+static_assert(EvaluateReclaimPlan(2950, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4, 2500).budgetMb == 768);
+
 constexpr uint64_t PAGE = 0x4000, SPAN = 0x20000;
 uint64_t lastModifier = 0, lastKey = 0;
 uint64_t Sign(uint64_t pointer, uint64_t modifier, uint32_t key) {

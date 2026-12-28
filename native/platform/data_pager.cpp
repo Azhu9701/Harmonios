@@ -1213,14 +1213,11 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     const uint64_t effectivePssMb = pssMb > 0 ? pssMb : vmRssMb;
 
     const HmReclaimPlan plan = EvaluateReclaimPlan(
-        vmRssMb, effectivePssMb, memAvailMb, cfg.reclaimMode, cfg.reclaimBudgetMb, cfg.coldIdleSec);
+        vmRssMb, effectivePssMb, memAvailMb, cfg.reclaimMode, cfg.reclaimBudgetMb, cfg.coldIdleSec, majFltPerSec);
     if (plan.skip) return;
     const int pressure = plan.pressure;
-    uint64_t budgetMb = plan.budgetMb;
+    const uint64_t budgetMb = plan.budgetMb;
     const uint64_t idleThreshold = plan.idleThresholdSec;
-    if (!rssEmergency && majFltPerSec > 2000) {
-        budgetMb = std::max<uint64_t>(budgetMb / 2, 16);
-    }
 
     const int bgAdvice = (cfg.reclaimMode == HmPagerReclaimMode::Cold) ? MADV_COLD : MADV_PAGEOUT;
     const bool bgSync = (bgAdvice == MADV_PAGEOUT);

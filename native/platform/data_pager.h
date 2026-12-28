@@ -67,7 +67,7 @@ struct HmReclaimPlan {
 };
 
 constexpr HmReclaimPlan EvaluateReclaimPlan(uint64_t vmRssMb, uint64_t pssMb, uint64_t memAvailMb,
-    HmPagerReclaimMode mode, uint64_t cfgBudgetMb, uint64_t cfgColdIdleSec) {
+    HmPagerReclaimMode mode, uint64_t cfgBudgetMb, uint64_t cfgColdIdleSec, uint64_t majFltPerSec = 0) {
     HmReclaimPlan plan;
     if (mode == HmPagerReclaimMode::None) { plan.skip = true; return plan; }
     plan.emergency = vmRssMb >= kReclaimEmergencyRssMb;
@@ -103,6 +103,8 @@ constexpr HmReclaimPlan EvaluateReclaimPlan(uint64_t vmRssMb, uint64_t pssMb, ui
         plan.idleThresholdSec = cfgColdIdleSec > 4 ? cfgColdIdleSec : 4;
         plan.minRecIntervalSec = 20;
     }
+    // Only adaptive budgets respond to refault pressure. Fixed modes returned above.
+    if (!plan.emergency && majFltPerSec > 2000) plan.budgetMb /= 2;
     return plan;
 }
 
