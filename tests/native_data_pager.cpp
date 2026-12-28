@@ -17,6 +17,16 @@ static_assert(EvaluateReclaimPlan(2500, 1500, 1800, HmPagerReclaimMode::Adaptive
 static_assert(!EvaluateReclaimPlan(2800, 1700, 1800, HmPagerReclaimMode::Adaptive, 128, 4).emergency);
 static_assert(EvaluateReclaimPlan(2100, 1200, 1800, HmPagerReclaimMode::Cold, 128, 4).budgetMb == 128);
 
+static_assert(ReclaimMajorFaultsPerSec(100, 1600, 850, 1450) == 2500);
+static_assert(ReclaimMajorFaultsPerSec(100, 1300, 850, 1450) == 2000);
+static_assert(ReclaimMajorFaultsPerSec(100, 3300, 850, 2450) == 2000);
+static_assert(ReclaimMajorFaultsPerSec(100, 101, 850, 850) == 0);
+static_assert(ReclaimMajorFaultsPerSec(100, 0, 850, 1450) == 0);
+static_assert(EvaluateReclaimPlan(2100, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 20);
+static_assert(EvaluateReclaimPlan(2300, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 5);
+static_assert(EvaluateReclaimPlan(2650, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 3);
+static_assert(EvaluateReclaimPlan(2950, 1250, 1800, HmPagerReclaimMode::Adaptive, 128, 4).minRecIntervalSec == 1);
+
 constexpr uint64_t PAGE = 0x4000, SPAN = 0x20000;
 uint64_t lastModifier = 0, lastKey = 0;
 uint64_t Sign(uint64_t pointer, uint64_t modifier, uint32_t key) {

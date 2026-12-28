@@ -9,6 +9,30 @@ use harmonios_runtime::host::{
 };
 use std::ffi::c_void;
 
+thread_local! {
+    static SAFE_COPY_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAFE_COPY_BUF: std::cell::UnsafeCell<crate::recover::JumpBuffer> =
+        const { std::cell::UnsafeCell::new(crate::recover::JumpBuffer([0; 256])) };
+}
+
+/// Execute `f` while armed to catch host `SIGSEGV`/`SIGBUS` (e.g. `copy_in`/`copy_out`
+/// touching a `PROT_NONE` guard page inside a registered region) and return `Err(14)` (`EFAULT`).
+pub unsafe fn with_safe_copy<F: FnOnce()>(f: F) -> Result<(), u32> {
+    SAFE_COPY_BUF.with(|cell| {
+        let buf = cell.get();
+        let jumped = crate::recover::sigsetjmp(buf, 0);
+        if jumped == 0 {
+            SAFE_COPY_ARMED.with(|a| a.set(true));
+            f();
+            SAFE_COPY_ARMED.with(|a| a.set(false));
+            Ok(())
+        } else {
+            SAFE_COPY_ARMED.with(|a| a.set(false));
+            Err(14) // EFAULT
+        }
+    })
+}
+
 /// Darwin ARM64 `ucontext_t` as measured on macOS 27 / arm64.
 /// `uc_mcontext` is a pointer at offset 48; the machine context starts with
 /// `__es` (16 bytes) followed by `__ss` (`__darwin_arm_thread_state64`).
@@ -237,12 +261,50 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
             }
             stop_here(Stop::GuestFault, pc, fault_addr, signal, insn);
         } else {
-            eprintln!("RE-RAISE sig={signal} pc={pc:#x} addr={fault_addr:#x} lr={:#x}", state.lr);
+            if SAFE_COPY_ARMED.with(|a| a.get()) {
+                SAFE_COPY_ARMED.with(|a| a.set(false));
+                SAFE_COPY_BUF.with(|cell| unsafe {
+                    crate::recover::siglongjmp(cell.get(), 1);
+                });
+            }
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            let sym_name = if unsafe { libc::dladdr(state.lr as *const c_void, &mut info) } != 0
+                && !info.dli_sname.is_null()
+            {
+                unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::from("?")
+            };
+            eprintln!(
+                "RE-RAISE sig={signal} pc={pc:#x} addr={fault_addr:#x} lr={:#x} ({sym_name})",
+                state.lr
+            );
             re_raise(signal);
         }
         return;
     }
     if !in_image {
+        if signal == libc::SIGTRAP && pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
+            let insn = unsafe { (pc as *const u32).read_volatile() };
+            if insn == crate::metal_bridge::BRK_MAIN_ENTRY
+                && crate::metal_bridge::consume_main_entry_hook(pc)
+            {
+                let new_sp = state.sp.wrapping_sub(80);
+                unsafe {
+                    let slots = new_sp as *mut u64;
+                    for i in 0..8 {
+                        slots.add(i).write_volatile(state.x[i]);
+                    }
+                    slots.add(8).write_volatile(state.lr);
+                    slots.add(9).write_volatile(pc);
+                }
+                state.sp = new_sp;
+                state.pc = crate::metal_bridge::hm_main_entry_trampoline as *const () as usize as u64;
+                return;
+            }
+        }
         if std::env::var_os("HM_TRACE_TRAPS").is_some() {
             let insn = if pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
                 unsafe { (pc as *const u32).read_volatile() }
@@ -260,14 +322,9 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     }
 
     let instruction = unsafe { (pc as *const u32).read_volatile() };
-    // Fast-path: check vm_protect for cache pages if needed, or count trap.
-    let entered = now_nanos();
-    let (traps, limit) = TRAPS.next_trap();
-    if limit != 0 && traps > limit {
-        stop_here(Stop::TrapLimit, pc, traps, signal, instruction);
-        return;
-    }
-
+    // Ultra-fast path for guest TLS reads (`mrs xN, tpidrro_el0` -> `brk #0x484d`):
+    // skip `clock_gettime` and trap-site hashing so hot `libobjc`/`libmalloc` loops
+    // spend minimum time inside `_sigtramp`.
     if instruction & !(31 << 5) == BRK_TLS_PREFIX {
         let register = ((instruction >> 5) & 31) as usize;
         if register != 31 {
@@ -284,13 +341,33 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
             };
         }
         TRAPS.inc_tls_trap();
-        TRAPS.record_site(pc, instruction, 2, now_nanos().saturating_sub(entered));
         state.pc = pc + 4;
         return;
     }
     if instruction == BRK_UNFAIR_LOCK {
-        TRAPS.record_site(pc, instruction, 3, now_nanos().saturating_sub(entered));
         state.pc = state.lr;
+        return;
+    }
+    if instruction == crate::metal_bridge::BRK_MAIN_ENTRY
+        && crate::metal_bridge::consume_main_entry_hook(pc)
+    {
+        let new_sp = state.sp.wrapping_sub(80);
+        unsafe {
+            let slots = new_sp as *mut u64;
+            for i in 0..8 {
+                slots.add(i).write_volatile(state.x[i]);
+            }
+            slots.add(8).write_volatile(state.lr);
+            slots.add(9).write_volatile(pc);
+        }
+        state.sp = new_sp;
+        state.pc = crate::metal_bridge::hm_main_entry_trampoline as *const () as usize as u64;
+        return;
+    }
+    let entered = now_nanos();
+    let (traps, limit) = TRAPS.next_trap();
+    if limit != 0 && traps > limit {
+        stop_here(Stop::TrapLimit, pc, traps, signal, instruction);
         return;
     }
     if instruction & 0xffe0_001f == BRK_DIAG_PREFIX {
@@ -473,7 +550,8 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
             );
         }
     }
-    if std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some()
+    static TRACE_LAUNCHD_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_LAUNCHD_LOG.get_or_init(|| std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some())
         && frame.number == 4
         && state.x[0] == 8
         && state.x[1] >= 0x1000_0000
@@ -486,7 +564,8 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         }
         eprintln!("[fd8] {}", String::from_utf8_lossy(&buf).trim_end());
     }
-    if std::env::var_os("HM_TRACE_PORT").is_some()
+    static TRACE_PORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_PORT.get_or_init(|| std::env::var_os("HM_TRACE_PORT").is_some())
         && matches!(frame.number, -26 | -25 | -24 | -19 | -18 | -16)
     {
         let interesting = (state.x[1] & 0xff00) == 0x0e00
@@ -505,7 +584,8 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
             );
         }
     }
-    if std::env::var_os("HM_TRACE_MACH").is_some() && frame.number == -47 {
+    static TRACE_MACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_MACH.get_or_init(|| std::env::var_os("HM_TRACE_MACH").is_some()) && frame.number == -47 {
         let is_vec = (m2_opts & 0x1_0000_0000) != 0;
         if is_vec && (m2_opts & 0x1) != 0 && m2_data >= 0x1000_0000 && m2_data < 0x8000_0000_0000 {
             let vptr = m2_data as *const u64;

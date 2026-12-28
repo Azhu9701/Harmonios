@@ -232,6 +232,7 @@ struct HmGpuDrawAction {
 // ---- Core Rust Metal-to-Vulkan FFI (`runtime/src/metal_objc.rs`) ----
 const char *hm_metal_objc_last_error();
 uint64_t hm_metal_objc_device_create();
+size_t hm_metal_pipeline_report(char *buf, size_t cap);
 uint64_t hm_metal_objc_get_shared_device();
 uint64_t hm_metal_objc_get_shared_queue();
 void hm_metal_objc_device_release(uint64_t device);
@@ -380,6 +381,7 @@ int32_t hm_metal_objc_compute_dispatch_threadgroups_indirect(uint64_t enc, uint6
 int32_t hm_metal_objc_compute_memory_barrier_scope(uint64_t enc, uint64_t scope);
 
 // ---- Rust GPU Core (`runtime/src/gpu/`) ----
+bool hm_gpu_supports_memoryless_targets(void);
 uint8_t hm_gpu_glass_alloc_or_update(uint32_t pid, uint8_t existing_id, const HmGlassDescriptor *desc);
 void hm_gpu_glass_clear_pid(uint32_t pid);
 void hm_gpu_glass_set_occluder_top_y(uint32_t pid, float top_y);

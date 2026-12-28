@@ -33,11 +33,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// Guest display geometry. iOS points, taken from the tested device session so
-/// `UIScreen`/safe-area arithmetic has the same inputs as on the phone.
-const DISPLAY_WIDTH: u32 = 1272;
-const DISPLAY_HEIGHT: u32 = 2860;
-const DISPLAY_SCALE: f32 = 3.5;
+/// Guest display geometry (iPhone 14 Plus / iOS 27.3 default; overridden by
+/// `configure_root_and_panel` from `identity` when available).
+const DISPLAY_WIDTH: u32 = 1284;
+const DISPLAY_HEIGHT: u32 = 2778;
+const DISPLAY_SCALE: f32 = 3.0;
 
 pub static PENDING_SETEXEC_UNWIND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -197,6 +197,7 @@ impl Backend {
                         ("com.apple.cfprefsd.xpc.daemon", "/usr/sbin/cfprefsd"),
                         ("com.apple.distnoted.xpc.daemon", "/usr/sbin/distnoted"),
                         ("com.apple.runningboardd", "/usr/libexec/runningboardd"),
+                        ("com.apple.coreservicesd", "/System/Library/CoreServices/coreservicesd"),
                         ("com.apple.lsd", "/usr/libexec/lsd"),
                         ("com.apple.mobile.installd", "/usr/libexec/installd"),
                         ("com.apple.mobile.keybagd", "/usr/libexec/keybagd"),
@@ -204,6 +205,50 @@ impl Backend {
                         (
                             "com.apple.containermanagerd",
                             "/usr/libexec/containermanagerd",
+                        ),
+                        (
+                            "com.apple.containermanagerd.system",
+                            "/usr/libexec/containermanagerd_system",
+                        ),
+                        ("com.apple.configd", "/usr/libexec/configd"),
+                        ("com.apple.securityd", "/usr/libexec/securityd"),
+                        ("com.apple.pluginkit.pkd", "/usr/libexec/pkd"),
+                        ("com.apple.nehelper", "/usr/libexec/nehelper"),
+                        (
+                            "com.apple.systemstatusd",
+                            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+                        ),
+                        (
+                            "com.apple.iconservices.iconservicesagent",
+                            "/System/Library/CoreServices/iconservicesagent",
+                        ),
+                        (
+                            "com.apple.tccd",
+                            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+                        ),
+                        (
+                            "com.apple.localizationswitcherd",
+                            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+                        ),
+                        (
+                            "com.apple.usernotificationsd",
+                            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+                        ),
+                        (
+                            "com.apple.managedconfiguration.profiled",
+                            "/usr/libexec/profiled",
+                        ),
+                        (
+                            "com.apple.mobilegestalt.xpc",
+                            "/usr/libexec/MobileGestaltHelper",
+                        ),
+                        (
+                            "com.apple.mobileactivationd",
+                            "/usr/libexec/mobileactivationd",
+                        ),
+                        (
+                            "com.apple.splashboard",
+                            "/usr/libexec/splashboardd",
                         ),
                         ("com.apple.backboardd", "/usr/libexec/backboardd"),
                         (
@@ -216,6 +261,10 @@ impl Backend {
                             if VPM_DAEMONS.iter().any(|(l, _)| *l == label.as_str()) {
                                 if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                                     let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                                    let bootstrap_target = spec.bootstrap_port.and_then(|gid| {
+                                        harmonios_runtime::mach_hub::MachHub::global()
+                                            .remote_target_for_global_id(gid)
+                                    });
                                     let job = harmonios_runtime::host::hub_relay::SpawnJob {
                                         pid: spec.pid,
                                         ppid: spec.ppid,
@@ -223,6 +272,7 @@ impl Backend {
                                         executable: spec.executable.clone(),
                                         argv: spec.argv.clone(),
                                         envp: spec.envp.clone(),
+                                        bootstrap_target,
                                     };
                                     match client.queue_spawn(job) {
                                         Ok(()) => {
@@ -241,13 +291,30 @@ impl Backend {
                                         }
                                     }
                                 }
+                            } else if matches!(
+                                label.as_str(),
+                                "com.apple.datamigrator"
+                                    | "com.apple.datamigratorhelper"
+                                    | "com.apple.MobileInstallationHelperService"
+                                    | "com.apple.ACCHWComponentAuthService"
+                            ) {
+                                // Fail on-demand XPCServices that HarmonyOS prunes so
+                                // backboardd/installd/SpringBoard do not hang waiting for
+                                // a reply on a parked port.
+                                return Err(2); // ENOENT
+                            } else {
+                                // Park unclaimed xpcproxy jobs (return Ok without exiting)
+                                // so launchd does not spin respawning them hundreds of times
+                                // and starving SpringBoard / backboardd.
+                                return Ok(spec.pid);
                             }
                         }
                     }
                     if let Some((base_label, _)) =
                         VPM_DAEMONS.iter().find(|(_, exe)| *exe == spec.executable)
                     {
-                        if spec.argv.iter().any(|a| a == "--init") {
+                        let is_init = spec.argv.iter().any(|a| a == "--init");
+                        if is_init && *base_label != "com.apple.mobile.usermanagerd" {
                             let vpid = spec.pid;
                             std::thread::spawn(move || {
                                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -258,13 +325,19 @@ impl Backend {
                             return Ok(vpid);
                         }
                         let is_from_xpcproxy = owner_pid != 1 && owner_pid != 0;
-                        let label = if is_from_xpcproxy {
+                        let label = if is_init {
+                            format!("{base_label}.init")
+                        } else if is_from_xpcproxy {
                             format!("{base_label}.exec")
                         } else {
                             (*base_label).to_string()
                         };
                         if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                             let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                            let bootstrap_target = spec.bootstrap_port.and_then(|gid| {
+                                harmonios_runtime::mach_hub::MachHub::global()
+                                    .remote_target_for_global_id(gid)
+                            });
                             let job = harmonios_runtime::host::hub_relay::SpawnJob {
                                 pid: spec.pid,
                                 ppid: spec.ppid,
@@ -272,9 +345,19 @@ impl Backend {
                                 executable: spec.executable.clone(),
                                 argv: spec.argv.clone(),
                                 envp: spec.envp.clone(),
+                                bootstrap_target,
                             };
                             match client.queue_spawn(job) {
                                 Ok(()) => {
+                                    if is_init {
+                                        let vpid = spec.pid;
+                                        std::thread::spawn(move || {
+                                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                                            harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(
+                                                vpid, 0,
+                                            );
+                                        });
+                                    }
                                     if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                                         eprintln!(
                                             "[vpm_spawner] queued direct exec label={label} pid={} exec={}",
@@ -387,10 +470,36 @@ pub unsafe extern "C" fn copy_in(
     output: *mut u8,
     size: usize,
 ) -> u32 {
+    if size == 0 {
+        return 0;
+    }
     match unsafe { signals::check(address, size as u64, false) } {
-        Ok(source) => {
-            unsafe { std::ptr::copy_nonoverlapping(source, output, size) };
-            0
+        Ok(_source) => {
+            // Always use Darwin `mach_vm_read_overwrite` so touching a
+            // `PROT_NONE` guard page or unmapped/deallocated page inside a
+            // registered region (including single-page 16 KiB reads from
+            // `create_memory_entry_full`) cleanly returns EFAULT (14) instead
+            // of raising SIGSEGV and killing the guest process.
+            extern "C" {
+                fn mach_vm_read_overwrite(
+                    target_task: u32,
+                    address: u64,
+                    size: u64,
+                    data: u64,
+                    outsize: *mut u64,
+                ) -> i32;
+            }
+            #[allow(deprecated)]
+            let task = unsafe { libc::mach_task_self() };
+            let mut outsize = 0u64;
+            let kr = unsafe {
+                mach_vm_read_overwrite(task, address, size as u64, output as u64, &mut outsize)
+            };
+            if kr == 0 && outsize == size as u64 {
+                0
+            } else {
+                14 // EFAULT
+            }
         }
         Err(error) => error,
     }
@@ -424,7 +533,18 @@ extern "C" fn on_present_surface(
     if pixels.is_null() || byte_len == 0 || width == 0 || height == 0 {
         return;
     }
+    let synced = {
+        #[cfg(target_os = "macos")]
+        {
+            harmonios_runtime::iosurface::table().sync_gpu_to_cpu_now(surface_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
     let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    let non_zero = slice.iter().step_by(64).filter(|&&b| b != 0).count();
     let ipc_dir = std::env::var_os("HM_IPC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
@@ -434,7 +554,14 @@ extern "C" fn on_present_surface(
     let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
     if std::fs::write(&tmp_path, slice).is_ok() {
         let _ = std::fs::rename(&tmp_path, &final_path);
-        if let Some(hub_sock) = std::env::var_os("HM_HUB_SOCK") {
+        eprintln!(
+            "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} synced={synced} nz64={non_zero} -> {}",
+            final_path.display()
+        );
+        let hub_sock = std::env::var_os("HM_HUB_SOCK")
+            .map(PathBuf::from)
+            .or_else(harmonios_runtime::mach_hub::hub_sock_path);
+        if let Some(hub_sock) = hub_sock {
             let pid = std::env::var("HM_GUEST_PID")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())

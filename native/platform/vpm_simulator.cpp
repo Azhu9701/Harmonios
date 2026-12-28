@@ -20,6 +20,7 @@
 #include "mem_probe.h"
 #include "objc_aot.h"
 #include "rootfs_pack.h"
+#include "system_library_name.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -133,6 +134,11 @@ bool hm_metal_objc_swapchain_is_landscape();
 }
 
 namespace {
+bool IsTvLauncher(const std::string &name)
+{
+    return name.find("PineBoard") != std::string::npos ||
+           name.find("BreadBoard") != std::string::npos;
+}
 
 struct SpawnJob {
     uint32_t pid = 0;
@@ -1486,6 +1492,8 @@ struct HmGpuTelemetry {
 };
 void hm_gpu_telemetry_snapshot(HmGpuTelemetry *out);
 void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap);
+void hm_metal_objc_gpu_hud_totals(
+    uint64_t *outCommits, uint64_t *outPasses, uint64_t *outDraws, uint64_t *outWorkUs);
 void hm_gpu_glass_clear_pid(uint32_t pid);
 uint64_t hm_harmony_vsync_get_period_ns();
 uint32_t hm_springboard_boot_flags(void);
@@ -1494,6 +1502,231 @@ uint32_t hm_springboard_boot_flags(void);
 static std::atomic<uint64_t> g_pendingTouchDownNs {0};
 
 namespace {
+struct PerfHudTracker {
+    static constexpr size_t kRecentCap = 160;
+    static constexpr size_t kHistBuckets = 28;
+    static constexpr uint64_t kBucketNs = 500000000ULL; // 500 ms
+
+    std::mutex mu;
+    uint64_t recentTsNs[kRecentCap] {};
+    uint32_t recentDtUs[kRecentCap] {};
+    size_t recentHead = 0;
+    size_t recentCount = 0;
+
+    uint64_t histBucketId[kHistBuckets] {};
+    uint16_t histFrames[kHistBuckets] {};
+
+    uint64_t prevSampleNs = 0;
+    uint64_t prevSysBusy = 0;
+    uint64_t prevSysTotal = 0;
+    bool prevSysValid = false;
+    uint64_t prevProcCpuNs = 0;
+    uint64_t prevDraws = 0;
+    uint64_t prevPasses = 0;
+    uint64_t prevGpuWorkUs = 0;
+    uint64_t prevPresentUs = 0;
+    uint64_t prevFrames = 0;
+    std::atomic<uint64_t> totalPresentUs {0};
+    double lastCpuPct = 0.0;
+    double lastGpuPct = 0.0;
+    uint64_t lastDrawsPerSec = 0;
+    uint64_t lastPassesPerSec = 0;
+
+    // Background async sampler for OH_HiDebug_GetSystemCpuUsage & OH_HiDebug_GetGraphicsMemory
+    // (those IPC calls take ~5-15ms, so keep them off the UI/NAPI thread).
+    std::atomic<uint64_t> lastPollNs {0};
+    std::atomic<bool> bgStarted {false};
+    std::atomic<int32_t> hidebugSysCpuX10 {-1};   // 0..1000 (tenths of a percent), -1 = unavailable
+    std::atomic<uint32_t> hidebugGfxMemKb {0};
+    std::atomic<uint32_t> hidebugAppPssKb {0};
+
+    void EnsureBgSamplerStarted(uint64_t nowNs) {
+        lastPollNs.store(nowNs, std::memory_order_relaxed);
+        bool expected = false;
+        if (!bgStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        std::thread([this]() {
+            struct NativeMemInfoBuf {
+                uint32_t pss;
+                uint32_t vss;
+                uint32_t rss;
+                uint32_t rest[13];
+            };
+            using GetSysCpuFn = double (*)();
+            using GetAppCpuFn = double (*)();
+            using GetGfxMemFn = int32_t (*)(uint32_t *);
+            using GetNativeMemFn = void (*)(NativeMemInfoBuf *);
+            void *lib = dlopen("libohhidebug.so", RTLD_LAZY | RTLD_LOCAL);
+            auto getSysCpu = lib ? reinterpret_cast<GetSysCpuFn>(dlsym(lib, "OH_HiDebug_GetSystemCpuUsage")) : nullptr;
+            auto getAppCpu = lib ? reinterpret_cast<GetAppCpuFn>(dlsym(lib, "OH_HiDebug_GetAppCpuUsage")) : nullptr;
+            auto getGfxMem = lib ? reinterpret_cast<GetGfxMemFn>(dlsym(lib, "OH_HiDebug_GetGraphicsMemory")) : nullptr;
+            auto getNativeMem = lib ? reinterpret_cast<GetNativeMemFn>(dlsym(lib, "OH_HiDebug_GetAppNativeMemInfo")) : nullptr;
+            uint32_t tick = 0;
+            for (;;) {
+                uint64_t curNs = 0;
+                hm_guest_clock(nullptr, 0, &curNs);
+                const uint64_t lastNs = lastPollNs.load(std::memory_order_relaxed);
+                const bool active = (curNs >= lastNs) && ((curNs - lastNs) < 3000000000ULL);
+                if (active) {
+                    double cpu = 0.0;
+                    if (getSysCpu) {
+                        cpu = getSysCpu();
+                    }
+                    if (cpu <= 0.0 && getAppCpu) {
+                        cpu = getAppCpu();
+                    }
+                    if (cpu > 0.0) {
+                        // HiDebug returns 0.0..1.0; guard in case a ROM returns 0..100.
+                        double pct = (cpu <= 1.0) ? (cpu * 100.0) : cpu;
+                        if (pct > 100.0) pct = 100.0;
+                        hidebugSysCpuX10.store(static_cast<int32_t>(pct * 10.0 + 0.5), std::memory_order_relaxed);
+                    }
+                    if (getGfxMem) {
+                        uint32_t kb = 0;
+                        if (getGfxMem(&kb) == 0 && kb > 0) {
+                            hidebugGfxMemKb.store(kb, std::memory_order_relaxed);
+                        }
+                    }
+                    // Sample PSS every 4th tick (~2s) to keep smaps_rollup overhead minimal.
+                    if (getNativeMem && (tick % 4 == 0)) {
+                        NativeMemInfoBuf memBuf {};
+                        getNativeMem(&memBuf);
+                        if (memBuf.pss > 0) {
+                            hidebugAppPssKb.store(memBuf.pss, std::memory_order_relaxed);
+                        }
+                    }
+                    ++tick;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                }
+            }
+        }).detach();
+    }
+
+    void RecordPresent(uint64_t nowNs, uint64_t prevNs) {
+        std::lock_guard<std::mutex> lock(mu);
+        uint32_t dtUs = 0;
+        if (prevNs != 0 && nowNs > prevNs) {
+            const uint64_t d = (nowNs - prevNs) / 1000ULL;
+            if (d < 5000000ULL) {
+                dtUs = static_cast<uint32_t>(d);
+            }
+        }
+        recentTsNs[recentHead] = nowNs;
+        recentDtUs[recentHead] = dtUs;
+        recentHead = (recentHead + 1) % kRecentCap;
+        if (recentCount < kRecentCap) ++recentCount;
+
+        const uint64_t bId = nowNs / kBucketNs;
+        const size_t slot = static_cast<size_t>(bId % kHistBuckets);
+        if (histBucketId[slot] != bId) {
+            histBucketId[slot] = bId;
+            histFrames[slot] = 1;
+        } else if (histFrames[slot] < 60000) {
+            ++histFrames[slot];
+        }
+    }
+};
+
+PerfHudTracker &PerfHud()
+{
+    static PerfHudTracker tracker;
+    return tracker;
+}
+
+uint64_t ParseProcFieldKb(const char *buf, const char *key)
+{
+    if (!buf || !key) return 0;
+    const char *p = std::strstr(buf, key);
+    if (!p) return 0;
+    p += std::strlen(key);
+    while (*p == ' ' || *p == '\t') ++p;
+    return std::strtoull(p, nullptr, 10);
+}
+
+bool ReadSmallTextFile(const char *path, char *buf, size_t cap)
+{
+    if (!path || !buf || cap < 2) return false;
+    FILE *fp = std::fopen(path, "r");
+    if (!fp) return false;
+    const size_t n = std::fread(buf, 1, cap - 1, fp);
+    std::fclose(fp);
+    buf[n] = '\0';
+    return n > 0;
+}
+
+bool ReadSysCpuTimes(uint64_t &outBusy, uint64_t &outTotal)
+{
+    char buf[512];
+    if (!ReadSmallTextFile("/proc/stat", buf, sizeof(buf))) return false;
+    if (std::strncmp(buf, "cpu ", 4) != 0) return false;
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    const int n = std::sscanf(buf + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+        &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+    if (n < 4) return false;
+    const uint64_t idleAll = static_cast<uint64_t>(idle + iowait);
+    const uint64_t busyAll = static_cast<uint64_t>(user + nice + sys + irq + softirq + steal);
+    outBusy = busyAll;
+    outTotal = busyAll + idleAll;
+    return outTotal > 0;
+}
+
+uint64_t ReadSelfCpuNs()
+{
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+    return 0;
+}
+
+std::string ReadCpuFreqSummary()
+{
+    uint64_t minKhz = 0, maxKhz = 0;
+    char path[96];
+    char buf[64];
+    for (int cpu = 0; cpu < 12; ++cpu) {
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+        if (!ReadSmallTextFile(path, buf, sizeof(buf))) continue;
+        const uint64_t khz = std::strtoull(buf, nullptr, 10);
+        if (khz < 100000ULL || khz > 6000000ULL) continue;
+        if (minKhz == 0 || khz < minKhz) minKhz = khz;
+        if (khz > maxKhz) maxKhz = khz;
+    }
+    if (maxKhz == 0) return {};
+    char out[32];
+    if (minKhz > 0 && minKhz != maxKhz) {
+        std::snprintf(out, sizeof(out), "%.1f/%.1f",
+            static_cast<double>(maxKhz) / 1000000.0,
+            static_cast<double>(minKhz) / 1000000.0);
+    } else {
+        std::snprintf(out, sizeof(out), "%.1fG", static_cast<double>(maxKhz) / 1000000.0);
+    }
+    return std::string(out);
+}
+
+std::vector<int> ReadThermalZonesC()
+{
+    std::vector<int> vals;
+    char path[96];
+    char buf[64];
+    for (int z = 0; z < 20; ++z) {
+        std::snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", z);
+        if (!ReadSmallTextFile(path, buf, sizeof(buf))) continue;
+        const long raw = std::strtol(buf, nullptr, 10);
+        int degC = (raw > 1000) ? static_cast<int>((raw + 500) / 1000) : static_cast<int>(raw);
+        if (degC >= 18 && degC <= 110) {
+            vals.push_back(degC);
+        }
+    }
+    if (vals.empty()) return vals;
+    std::sort(vals.begin(), vals.end(), std::greater<int>());
+    if (vals.size() > 3) vals.resize(3);
+    return vals;
+}
+
 struct PendingTouchMove {
     bool pending = false;
     float x = 0.0f;
@@ -1552,6 +1785,8 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
     bool directScanout)
 {
+    uint64_t presentStartNs = 0;
+    hm_guest_clock(nullptr, 0, &presentStartNs);
     const uint64_t activeProj = g_activeProjectedWindowHandle.load(std::memory_order_acquire);
     bool presented = false;
     if (activeProj != 0) {
@@ -1572,7 +1807,14 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
+    if (nowNs > presentStartNs) {
+        const uint64_t pUs = (nowNs - presentStartNs) / 1000ULL;
+        if (pUs < 200000ULL) {
+            PerfHud().totalPresentUs.fetch_add(pUs, std::memory_order_relaxed);
+        }
+    }
     const uint64_t prevNs = sim.lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    PerfHud().RecordPresent(nowNs, prevNs);
     FlushCoalescedTouchMovesOnPresent(nowNs);
     {
         const uint64_t downNs = g_pendingTouchDownNs.exchange(0, std::memory_order_acq_rel);
@@ -1688,7 +1930,8 @@ void OnSimulatorPresentSurface(
     sim.frameHeight.store(height, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
-    sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
+    const uint64_t prevNs = sim.lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    PerfHud().RecordPresent(nowNs, prevNs);
     const uint64_t frameNo = sim.presentedFrames.fetch_add(1, std::memory_order_release) + 1;
     if (frameNo == 14) NotifyBootHomeScreenReady();
     const uint64_t activeProj = g_activeProjectedWindowHandle.load(std::memory_order_acquire);
@@ -1723,14 +1966,7 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
         return it->second;
     }
     const char *envSlot = std::getenv("HM_VM_SLOT");
-    const bool hasSlot = envSlot && envSlot[0];
-    const bool isSysBinary = soname.rfind("libhm_sys_", 0) == 0;
-    std::string effectiveSoname = soname;
-    if (hasSlot && isSysBinary && soname[0] != '/') {
-        // Secondary VM instance: map `libhm_sys_<name>.so` -> `libhm_<slot>_sys_<name>.so`
-        // so it lives alongside primary `libhm_sys_*.so` in flat `libs/arm64/` with zero collision.
-        effectiveSoname = std::string("libhm_") + envSlot + "_sys_" + soname.substr(10);
-    }
+    const std::string effectiveSoname = hm::SystemLibraryName(soname, envSlot);
     void *h = dlopen(effectiveSoname.c_str(), flags);
     if (!h && effectiveSoname[0] != '/') {
         const char *prefixes[] = {
@@ -1958,7 +2194,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 e.find("/Bundle/Application/") != std::string::npos;
             if (!inApps) return false;
             if (e.find("SpringBoard") != std::string::npos ||
-                e.find("Carousel") != std::string::npos ||
+                (e.find("Carousel") != std::string::npos || IsTvLauncher(e)) ||
                 e.find("AssistiveTouch") != std::string::npos ||
                 e.find("InputUI") != std::string::npos ||
                 e.find("Spotlight") != std::string::npos ||
@@ -2151,6 +2387,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 !isXpcProxy &&
                 (job.guestExecutable.find(".app/") != std::string::npos) &&
                 (job.guestExecutable.find(".appex/") == std::string::npos) &&
+                !IsTvLauncher(job.guestExecutable) &&
                 (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
                 (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
                 (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
@@ -2184,6 +2421,12 @@ void RunVirtualProcessThread(SpawnJob job)
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
             if (rssMb > 3800) {
+                // Reclaim clean file-backed pages before killing live wallpaper/widget hosts.
+                (void)HmDataPager::ReclaimRssEmergency(2900);
+                rssMb = HmDataPager::CurrentVmRssMb();
+            }
+            const uint64_t availMb = rssMb > 3800 ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
+            if (rssMb > 3800) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2206,7 +2449,17 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
+                        const bool isWallpaperOrWidget =
+                            rec.executable.find("PosterBoard") != std::string::npos ||
+                            rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
+                            rec.executable.find("Poster.appex") != std::string::npos ||
+                            rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                            rec.executable.find("Widget.appex") != std::string::npos ||
+                            rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                        if (isWallpaperOrWidget && availMb >= 768) {
+                            continue;
+                        }
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
                         } else if (rssMb > 4000 &&
@@ -2391,7 +2644,7 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         const bool isSpringBoard =
             job.guestExecutable.find("SpringBoard") != std::string::npos ||
-            job.guestExecutable.find("Carousel") != std::string::npos;
+            job.guestExecutable.find("Carousel") != std::string::npos || IsTvLauncher(job.guestExecutable);
         const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
@@ -2462,7 +2715,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.guestExecutable.find("PosterBoard") != std::string::npos ||
                 (isXpcProxy && (
                     arg1.find("SpringBoard") != std::string::npos ||
-                    arg1.find("Carousel") != std::string::npos ||
+                    (arg1.find("Carousel") != std::string::npos || IsTvLauncher(arg1)) ||
                     arg1.find("backboardd") != std::string::npos ||
                     arg1.find("assistivetouchd") != std::string::npos ||
                     arg1.find("runningboardd") != std::string::npos ||
@@ -2760,6 +3013,7 @@ void RunVirtualProcessThread(SpawnJob job)
                             e.find(".appex/") == std::string::npos &&
                             (e.find("/Applications/") != std::string::npos ||
                              e.find("/Bundle/Application/") != std::string::npos) &&
+                            !IsTvLauncher(e) &&
                             e.find("SpringBoard") == std::string::npos &&
                             e.find("AssistiveTouch") == std::string::npos &&
                             e.find("InputUI") == std::string::npos &&
@@ -3162,9 +3416,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             const uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
             const uint32_t earlyPanelPpi = sim.config.ppi ? sim.config.ppi : 458;
             const uint32_t earlyPanelHz = sim.config.refreshHz ? sim.config.refreshHz : 120;
-            // Seed active panel geometry before `hm_vpm_prune_uncompiled_launchd_jobs`
-            // runs `seed_simulator_boot_preferences`, so `.mg_cache_mode_v1` reflects
-            // the actual device resolution instead of the default 1284x2778@3x.
+            // Seed active panel geometry AND renderScale from features.json BEFORE
+            // `hm_vpm_prune_uncompiled_launchd_jobs` runs `seed_simulator_boot_preferences`,
+            // so `.mg_cache_mode_v1` reflects the actual scaled resolution and `@2x`/`@3x`
+            // backing scale instead of defaulting to 1.0x @3x.
             hm_iokit_set_root_and_panel(
                 sim.config.iosRoot.c_str(),
                 sim.config.iosRoot.size(),
@@ -3172,6 +3427,20 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 earlyPanelH,
                 earlyPanelPpi,
                 earlyPanelHz);
+            {
+                float earlyRenderScale = 0.0f;
+                std::ifstream featCfg(sim.config.iosRoot + "/System/Library/Caches/harmonios/features.json");
+                if (featCfg.is_open()) {
+                    std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                    earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
+                }
+                if ((earlyPanelW <= 512 && earlyPanelH <= 512) ||
+                    (earlyPanelW == 1398 && earlyPanelH == 2034) ||
+                    (earlyPanelW == 2853 && earlyPanelH == 2007)) {
+                    earlyRenderScale = 1.0f;
+                }
+                hm_sim_set_display_render_scale(earlyRenderScale);
+            }
             const uint32_t prunedJobs = hm_vpm_prune_uncompiled_launchd_jobs(sim.config.iosRoot.c_str());
             if (prunedJobs > 0) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -3297,7 +3566,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
             }
         }
-        if (panelW <= 512 && panelH <= 512) {
+        if ((panelW <= 512 && panelH <= 512) ||
+            (panelW == 1398 && panelH == 2034) ||
+            (panelW == 2853 && panelH == 2007)) {
             renderScale = 1.0f;
         }
         hm_sim_set_display_render_scale(renderScale);
@@ -3329,7 +3600,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 #if defined(__linux__) || defined(__OHOS__)
             prctl(PR_SET_NAME, "hm:vk_prewarm", 0, 0, 0);
 #endif
-            (void)hm_metal_objc_device_create();
+            if (auto device = hm_metal_objc_device_create()) {
+                hm_metal_objc_device_release(device);
+            }
         }).detach();
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
@@ -3350,6 +3623,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
                 if ((round <= 20 || (round % 4) == 0) && !HmDataPager::IsInInteractionQuietWindow()) {
                     HmDataPager::LogGlobalMemStats(round, liveCount);
+                    char stats[320] {};
+                    if (hm_metal_pipeline_report(stats, sizeof(stats))) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "SimPipeline %{public}s", stats);
+                    }
                 }
 
                 // Generic VPM Lifecycle Manager sweep:
@@ -3360,7 +3638,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     uint64_t fileMb = 0;
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
-                    const uint64_t availMb = hm::vpm::FileDominatedRss(rssMb, fileMb, vmas)
+                    const uint64_t availMb =
+                        (rssMb >= 3400 || hm::vpm::FileDominatedRss(rssMb, fileMb, vmas))
                         ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
@@ -3450,9 +3729,17 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 if (age < kGraceNs) continue;
                                 if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                                 if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    const bool isWallpaperOrWidgetAppex =
+                                        rec.executable.find("Poster.appex") != std::string::npos ||
+                                        rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                                        rec.executable.find("Widget.appex") != std::string::npos ||
+                                        rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                                    if (isWallpaperOrWidgetAppex && vmas < 50000 && availMb >= 768) {
+                                        continue;
+                                    }
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
                                            (rssMb >= hm::vpm::kBackgroundRssMb ||
@@ -3468,6 +3755,14 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
                                             rec.executable.find("ClockAngel") != std::string::npos)) {
+                                    // VmRSS is mostly reclaimable file-backed cache; do not kill active
+                                    // wallpaper/widget hosts during boot unless host MemAvail is genuinely low.
+                                    const bool isWallpaperOrWidgetHost =
+                                        rec.executable.find("PosterBoard") != std::string::npos ||
+                                        rec.executable.find("WidgetRenderer_Default") != std::string::npos;
+                                    if (isWallpaperOrWidgetHost && vmas < 50000 && availMb >= 1024) {
+                                        continue;
+                                    }
                                     cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
                                 }
                             }
@@ -3494,13 +3789,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const bool interesting =
                         (round > 20)
                             ? (rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                pid == s.foregroundAppPid)
                             : (rec.executable.find("/launchd") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("PosterBoard") != std::string::npos ||
                                rec.executable.find("/dasd") != std::string::npos ||
                                rec.executable.find("/configd") != std::string::npos ||
@@ -3920,6 +4215,218 @@ std::string hm_ios_simulator_status_json()
         if (!first) out << ',';
         first = false;
         out << '"' << JsonEscape(m) << '"';
+    }
+    out << "]}";
+    return out.str();
+}
+
+std::string hm_ios_simulator_perf_json()
+{
+    uint64_t nowNs = 0;
+    hm_guest_clock(nullptr, 0, &nowNs);
+
+    auto &hud = PerfHud();
+    hud.EnsureBgSamplerStarted(nowNs);
+    double fps = 0.0;
+    double p50Ms = 0.0;
+    double p95Ms = 0.0;
+    uint32_t history[PerfHudTracker::kHistBuckets] {};
+    double cpuPct = 0.0;
+    double gpuPct = 0.0;
+    uint64_t drawsPerSec = 0;
+    uint64_t passesPerSec = 0;
+
+    HmGpuTelemetry tel {};
+    hm_gpu_telemetry_snapshot(&tel);
+    uint64_t hudCommits = 0, hudPasses = 0, hudDraws = 0, hudGpuWorkUs = 0;
+    hm_metal_objc_gpu_hud_totals(&hudCommits, &hudPasses, &hudDraws, &hudGpuWorkUs);
+    const uint64_t totalDraws = tel.total_draws + hudDraws;
+    const uint64_t totalPasses = tel.total_passes + hudPasses;
+    const uint64_t totalPresentUs = hud.totalPresentUs.load(std::memory_order_relaxed);
+
+    const uint64_t vsyncPeriodNs = hm_harmony_vsync_get_period_ns();
+    const uint32_t targetHz = vsyncPeriodNs
+        ? static_cast<uint32_t>((1000000000ULL + vsyncPeriodNs / 2) / vsyncPeriodNs)
+        : 120u;
+
+    {
+        std::lock_guard<std::mutex> lock(hud.mu);
+        uint32_t dts[PerfHudTracker::kRecentCap];
+        size_t dtCount = 0;
+        uint32_t winFrames = 0;
+        for (size_t i = 0; i < hud.recentCount; ++i) {
+            const uint64_t ts = hud.recentTsNs[i];
+            if (ts != 0 && nowNs >= ts && (nowNs - ts) <= 1000000000ULL) {
+                ++winFrames;
+                if (hud.recentDtUs[i] > 0) {
+                    dts[dtCount++] = hud.recentDtUs[i];
+                }
+            }
+        }
+        fps = static_cast<double>(winFrames);
+        if (dtCount > 0) {
+            std::sort(dts, dts + dtCount);
+            p50Ms = static_cast<double>(dts[dtCount / 2]) / 1000.0;
+            p95Ms = static_cast<double>(dts[(dtCount * 95) / 100]) / 1000.0;
+        }
+
+        const uint64_t curBucket = nowNs / PerfHudTracker::kBucketNs;
+        const uint64_t inBucketNs = nowNs % PerfHudTracker::kBucketNs;
+        for (size_t i = 0; i < PerfHudTracker::kHistBuckets; ++i) {
+            const uint64_t offset = static_cast<uint64_t>(PerfHudTracker::kHistBuckets - 1 - i);
+            const uint64_t bId = (curBucket >= offset) ? (curBucket - offset) : 0;
+            const size_t slot = static_cast<size_t>(bId % PerfHudTracker::kHistBuckets);
+            if (bId != 0 && hud.histBucketId[slot] == bId) {
+                if (offset == 0) {
+                    const double fracSec = std::max(0.18, static_cast<double>(inBucketNs) / 1e9);
+                    const uint32_t est = static_cast<uint32_t>(static_cast<double>(hud.histFrames[slot]) / fracSec + 0.5);
+                    history[i] = std::min<uint32_t>(est, targetHz);
+                } else {
+                    history[i] = std::min<uint32_t>(static_cast<uint32_t>(hud.histFrames[slot]) * 2u, targetHz);
+                }
+            } else {
+                history[i] = 0u;
+            }
+        }
+
+        uint64_t sysBusy = 0, sysTotal = 0;
+        const bool sysOk = ReadSysCpuTimes(sysBusy, sysTotal);
+        const uint64_t procCpuNs = ReadSelfCpuNs();
+        const int32_t hdCpuX10 = hud.hidebugSysCpuX10.load(std::memory_order_relaxed);
+        const uint64_t curPresentedFrames = Sim().presentedFrames.load(std::memory_order_acquire);
+
+        if (hud.prevSampleNs != 0 && nowNs > hud.prevSampleNs) {
+            const uint64_t elapsedNs = nowNs - hud.prevSampleNs;
+            const double elapsedSec = static_cast<double>(elapsedNs) / 1e9;
+            if (elapsedSec >= 0.15) {
+                if (hdCpuX10 >= 0) {
+                    hud.lastCpuPct = static_cast<double>(hdCpuX10) / 10.0;
+                } else if (sysOk && hud.prevSysValid && sysTotal > hud.prevSysTotal && sysBusy >= hud.prevSysBusy) {
+                    double pct = (static_cast<double>(sysBusy - hud.prevSysBusy) * 100.0)
+                        / static_cast<double>(sysTotal - hud.prevSysTotal);
+                    if (pct < 0.0) pct = 0.0;
+                    if (pct > 100.0) pct = 100.0;
+                    hud.lastCpuPct = pct;
+                } else if (procCpuNs >= hud.prevProcCpuNs) {
+                    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                    const double denom = static_cast<double>(elapsedNs) * static_cast<double>(ncpu > 0 ? ncpu : 1);
+                    double pct = (static_cast<double>(procCpuNs - hud.prevProcCpuNs) * 100.0) / denom;
+                    if (pct < 0.0) pct = 0.0;
+                    if (pct > 100.0) pct = 100.0;
+                    hud.lastCpuPct = pct;
+                }
+
+                const uint64_t dDraws = (totalDraws >= hud.prevDraws) ? (totalDraws - hud.prevDraws) : 0;
+                const uint64_t dPasses = (totalPasses >= hud.prevPasses) ? (totalPasses - hud.prevPasses) : 0;
+                const uint64_t dGpuWorkUs = (hudGpuWorkUs >= hud.prevGpuWorkUs) ? (hudGpuWorkUs - hud.prevGpuWorkUs) : 0;
+                const uint64_t dPresentUs = (totalPresentUs >= hud.prevPresentUs) ? (totalPresentUs - hud.prevPresentUs) : 0;
+                const uint64_t dFrames = (curPresentedFrames >= hud.prevFrames) ? (curPresentedFrames - hud.prevFrames) : 0;
+                hud.lastDrawsPerSec = static_cast<uint64_t>(static_cast<double>(dDraws) / elapsedSec);
+                hud.lastPassesPerSec = static_cast<uint64_t>(static_cast<double>(dPasses) / elapsedSec);
+
+                const uint64_t estSwapGpuUs = dFrames * static_cast<uint64_t>(tel.p50_us > 0 ? tel.p50_us : 800u);
+                const uint64_t effPresentUs = std::max(dPresentUs, estSwapGpuUs);
+                const double elapsedUs = static_cast<double>(elapsedNs) / 1000.0;
+                double gPct = (static_cast<double>(dGpuWorkUs + effPresentUs) * 100.0) / elapsedUs;
+                if (gPct < 0.0) gPct = 0.0;
+                if (gPct > 100.0) gPct = 100.0;
+                hud.lastGpuPct = gPct;
+
+                hud.prevSampleNs = nowNs;
+                hud.prevSysBusy = sysBusy;
+                hud.prevSysTotal = sysTotal;
+                hud.prevSysValid = sysOk;
+                hud.prevProcCpuNs = procCpuNs;
+                hud.prevDraws = totalDraws;
+                hud.prevPasses = totalPasses;
+                hud.prevGpuWorkUs = hudGpuWorkUs;
+                hud.prevPresentUs = totalPresentUs;
+                hud.prevFrames = curPresentedFrames;
+            }
+        } else {
+            if (hdCpuX10 >= 0) {
+                hud.lastCpuPct = static_cast<double>(hdCpuX10) / 10.0;
+            }
+            hud.prevSampleNs = nowNs;
+            hud.prevSysBusy = sysBusy;
+            hud.prevSysTotal = sysTotal;
+            hud.prevSysValid = sysOk;
+            hud.prevProcCpuNs = procCpuNs;
+            hud.prevDraws = totalDraws;
+            hud.prevPasses = totalPasses;
+            hud.prevGpuWorkUs = hudGpuWorkUs;
+            hud.prevPresentUs = totalPresentUs;
+            hud.prevFrames = curPresentedFrames;
+        }
+        cpuPct = hud.lastCpuPct;
+        gpuPct = hud.lastGpuPct;
+        drawsPerSec = hud.lastDrawsPerSec;
+        passesPerSec = hud.lastPassesPerSec;
+    }
+
+    const double presentP50Ms = static_cast<double>(tel.p50_us) / 1000.0;
+    const double presentP95Ms = static_cast<double>(tel.p95_us) / 1000.0;
+
+    char statusBuf[4096] {};
+    char meminfoBuf[4096] {};
+    ReadSmallTextFile("/proc/self/status", statusBuf, sizeof(statusBuf));
+    ReadSmallTextFile("/proc/meminfo", meminfoBuf, sizeof(meminfoBuf));
+    const uint64_t rssMb = ParseProcFieldKb(statusBuf, "VmRSS:") / 1024ULL;
+    const uint64_t rssAnonMb = ParseProcFieldKb(statusBuf, "RssAnon:") / 1024ULL;
+    const uint64_t threads = ParseProcFieldKb(statusBuf, "Threads:");
+    const uint64_t memTotalMb = ParseProcFieldKb(meminfoBuf, "MemTotal:") / 1024ULL;
+    const uint64_t memAvailMb = ParseProcFieldKb(meminfoBuf, "MemAvailable:") / 1024ULL;
+    const uint64_t memUsedMb = (memTotalMb > memAvailMb) ? (memTotalMb - memAvailMb) : rssMb;
+    const double memPct = (memTotalMb > 0)
+        ? (static_cast<double>(memUsedMb) * 100.0 / static_cast<double>(memTotalMb))
+        : 0.0;
+
+    size_t liveProcs = 0;
+    uint64_t presentedFrames = 0;
+    {
+        auto &sim = Sim();
+        presentedFrames = sim.presentedFrames.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(sim.mutex);
+        liveProcs = sim.liveProcs.size();
+    }
+
+    const uint64_t gfxMemMb = hud.hidebugGfxMemKb.load(std::memory_order_relaxed) / 1024ULL;
+    const uint64_t appPssMb = hud.hidebugAppPssKb.load(std::memory_order_relaxed) / 1024ULL;
+    const uint64_t appMemMb = (appPssMb > 0) ? appPssMb : rssMb;
+    const std::string cpuFreq = ReadCpuFreqSummary();
+    const std::vector<int> temps = ReadThermalZonesC();
+
+    std::ostringstream out;
+    out << "{\"fps\":" << static_cast<int>(fps + 0.5)
+        << ",\"targetHz\":" << targetHz
+        << ",\"p50Ms\":" << (static_cast<int>(p50Ms * 10.0 + 0.5) / 10.0)
+        << ",\"p95Ms\":" << (static_cast<int>(p95Ms * 10.0 + 0.5) / 10.0)
+        << ",\"presentP50Ms\":" << (static_cast<int>(presentP50Ms * 10.0 + 0.5) / 10.0)
+        << ",\"presentP95Ms\":" << (static_cast<int>(presentP95Ms * 10.0 + 0.5) / 10.0)
+        << ",\"drawsPerSec\":" << drawsPerSec
+        << ",\"passesPerSec\":" << passesPerSec
+        << ",\"presentedFrames\":" << presentedFrames
+        << ",\"cpuPct\":" << static_cast<int>(cpuPct + 0.5)
+        << ",\"cpuFreq\":\"" << JsonEscape(cpuFreq) << "\""
+        << ",\"gpuPct\":" << static_cast<int>(gpuPct + 0.5)
+        << ",\"gpuMemMb\":" << gfxMemMb
+        << ",\"appMemMb\":" << appMemMb
+        << ",\"rssMb\":" << rssMb
+        << ",\"rssAnonMb\":" << rssAnonMb
+        << ",\"memPct\":" << static_cast<int>(memPct + 0.5)
+        << ",\"memUsedMb\":" << memUsedMb
+        << ",\"memTotalMb\":" << memTotalMb
+        << ",\"liveProcs\":" << liveProcs
+        << ",\"threads\":" << threads
+        << ",\"temps\":[";
+    for (size_t i = 0; i < temps.size(); ++i) {
+        if (i > 0) out << ',';
+        out << temps[i];
+    }
+    out << "],\"history\":[";
+    for (size_t i = 0; i < PerfHudTracker::kHistBuckets; ++i) {
+        if (i > 0) out << ',';
+        out << history[i];
     }
     out << "]}";
     return out.str();

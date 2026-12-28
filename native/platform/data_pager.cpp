@@ -1124,25 +1124,25 @@ void HmDataPager::StartReclaimThread() {
 #endif
         size_t rrCursor = 0;
         int64_t prevMajFlt = 0;
-        uint64_t prevTickSec = MonotonicSec();
+        uint64_t prevTickMs = MonotonicMs();
         struct rusage ruInit {};
         if (getrusage(RUSAGE_SELF, &ruInit) == 0) {
             prevMajFlt = ruInit.ru_majflt;
         }
-        // Let early boot finish without contending on mmap_lock / fdatasync,
-        // unless VmRSS is already approaching HarmonyOS's ~5GB RSS_THRESHOLD_KILLER.
-        for (int i = 0; i < 60 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
-            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= 3800) break;
+        // Let boot finish (including SpringBoard post-launch asset init) without
+        // contending on mmap_lock / zRAM swap, unless RSS reaches the emergency threshold.
+        for (int i = 0; i < 225 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= kReclaimEmergencyRssMb) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
             const uint64_t rssNow = HmDataPager::CurrentVmRssMb();
-            const int sleepSteps = (rssNow >= 2950) ? 2 : (rssNow >= 2300 ? 3 : 8);
+            const int sleepSteps = (rssNow >= kReclaimEmergencyRssMb) ? 2 : (rssNow >= 2300 ? 3 : 8);
             for (int i = 0; i < sleepSteps && !gReclaimStop.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
             if (gReclaimStop.load(std::memory_order_acquire)) break;
-            HmDataPager::RunReclaimTick(rrCursor, prevMajFlt, prevTickSec);
+            HmDataPager::RunReclaimTick(rrCursor, prevMajFlt, prevTickMs);
         }
         gReclaimRunning.store(false, std::memory_order_release);
     });
@@ -1173,26 +1173,23 @@ bool HmDataPager::IsInInteractionQuietWindow() {
     return MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed);
 }
 
-void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec) {
+void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickMs) {
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
-    const bool rssEmergency = (vmRssMb >= 2950);
+    const bool rssEmergency = vmRssMb >= kReclaimEmergencyRssMb;
     if (!rssEmergency && MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
-    const uint64_t nowSec = MonotonicSec();
-    const uint64_t dtSec = (nowSec > prevTickSec) ? (nowSec - prevTickSec) : 1;
-    prevTickSec = nowSec;
+    const uint64_t nowMs = MonotonicMs();
+    const uint64_t nowSec = nowMs / 1000;
 
-    int64_t curMajFlt = prevMajFlt;
+    uint64_t majFltPerSec = 0;
     struct rusage ru {};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
-        curMajFlt = ru.ru_majflt;
+        majFltPerSec = ReclaimMajorFaultsPerSec(prevMajFlt, ru.ru_majflt, prevTickMs, nowMs);
+        prevMajFlt = ru.ru_majflt;
+        prevTickMs = nowMs;
     }
-    const uint64_t majFltPerSec = (curMajFlt > prevMajFlt)
-        ? static_cast<uint64_t>(curMajFlt - prevMajFlt) / dtSec
-        : 0;
-    prevMajFlt = curMajFlt;
 
     const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
     static std::atomic<uint64_t> s_cachedPssMb {0};
@@ -1229,7 +1226,6 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     const bool bgSync = (bgAdvice == MADV_PAGEOUT);
     size_t remainingBytes = static_cast<size_t>(budgetMb) * 1024ULL * 1024ULL;
     const size_t maxTargets = rssEmergency ? 32 : 12;
-    const uint64_t minRecIntervalSec = rssEmergency ? 1 : 5;
 
     struct Target {
         HmDataPager *pager;
@@ -1264,7 +1260,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
                 targets.push_back({p, usePageout ? MADV_PAGEOUT : MADV_COLD, usePageout});
             } else {
                 if (idleSec < idleThreshold) continue;
-                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < minRecIntervalSec) continue;
+                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < plan.minRecIntervalSec) continue;
                 p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
                 targets.push_back({p, bgAdvice, bgSync});
             }

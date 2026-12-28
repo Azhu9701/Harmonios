@@ -4,6 +4,7 @@
 //!
 //! 100% Pure Rust. Zero Go, Zero Python.
 
+use harmonios_format::iokit_registry::TvGuest;
 use super::{Process, TrapFrame};
 use crate::darwin::abi::{KernReturn, MachMsgReturn, ARM64_PAGE_MASK};
 use crate::iokit_registry::{
@@ -217,6 +218,136 @@ static DUO_CREASE_RECT_BITS: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Normalized screen rect `[u0, v0, u1, v1]` inside the full-stage Duo XComponent,
+/// updated by `DuoFoldRenderer` on each frame so touch hits stay 1:1 pixel-accurate.
+static DUO_TOUCH_RECT_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),          // 0.0
+    AtomicU32::new(0),          // 0.0
+    AtomicU32::new(0x3f80_0000), // 1.0
+    AtomicU32::new(0x3f80_0000), // 1.0
+];
+/// Clockwise-degree rotation (0/90/180/270) the renderer applies to the inner panel texture;
+/// touch must apply the same UV transform to land in portrait digitizer space.
+static DUO_TOUCH_ROT_DEG: AtomicU32 = AtomicU32::new(0);
+static DUO_TOUCH_RECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DUO_OUTER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
+static DUO_INNER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
+
+/// True when the unfolded inner panel is the active main display (landscape-native
+/// 2853x2007 / nativeRotation 270 on iPhone Duo).
+pub fn duo_inner_is_main() -> bool {
+    crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire)
+}
+
+pub fn set_duo_touch_rotation(deg: u32) {
+    DUO_TOUCH_ROT_DEG.store(deg % 360, Ordering::Release);
+}
+
+pub fn set_duo_touch_rect(u0: f32, v0: f32, u1: f32, v1: f32) {
+    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+        return;
+    }
+    let u0 = u0.clamp(0.0, 1.0);
+    let v0 = v0.clamp(0.0, 1.0);
+    let u1 = u1.clamp(u0 + 0.01, 1.0);
+    let v1 = v1.clamp(v0 + 0.01, 1.0);
+    DUO_TOUCH_RECT_BITS[0].store(u0.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[1].store(v0.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[2].store(u1.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[3].store(v1.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_ACTIVE.store(true, Ordering::Release);
+}
+
+pub fn duo_touch_rect() -> Option<[f32; 4]> {
+    if !DUO_TOUCH_RECT_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        f32::from_bits(DUO_TOUCH_RECT_BITS[0].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[1].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[2].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[3].load(Ordering::Relaxed)),
+    ])
+}
+
+pub fn record_duo_panel_surface(display: u8, layers: &[u32]) {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    if let Some(&sid) = layers.iter().find(|&&id| id != 0) {
+        let is_inner = (display == 0) == duo_inner_is_main();
+        if is_inner {
+            DUO_INNER_SURFACE_ID.store(sid, Ordering::Release);
+        } else {
+            DUO_OUTER_SURFACE_ID.store(sid, Ordering::Release);
+        }
+    }
+}
+
+/// Returns `(outer_surface_id, inner_surface_id)` cached from Duo display swaps.
+pub fn duo_panel_surface_ids() -> (u32, u32) {
+    (
+        DUO_OUTER_SURFACE_ID.load(Ordering::Acquire),
+        DUO_INNER_SURFACE_ID.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(not(test))]
+fn schedule_duo_case_represent() {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    static WAKE: OnceLock<std::sync::Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let p = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let bg = p.clone();
+        let _ = std::thread::Builder::new()
+            .name("hm-duo-case".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    {
+                        let mut dirty = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*dirty {
+                            dirty = cv.wait(dirty).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *dirty = false;
+                    }
+                    let raw_gpu_cb = PRESENT_GPU_CALLBACK.load(Ordering::Acquire);
+                    if raw_gpu_cb == 0 {
+                        continue;
+                    }
+                    let (outer_id, inner_id) = duo_panel_surface_ids();
+                    let sid = if INNER_PANEL_ON.load(Ordering::Acquire) {
+                        if inner_id != 0 {
+                            inner_id
+                        } else {
+                            FRONT_SURFACE_ID.load(Ordering::Acquire)
+                        }
+                    } else if outer_id != 0 {
+                        outer_id
+                    } else {
+                        FRONT_SURFACE_ID.load(Ordering::Acquire)
+                    };
+                    if sid != 0 {
+                        let gpu_cb: PresentGpuSurfaceCallback =
+                            unsafe { std::mem::transmute(raw_gpu_cb) };
+                        let _ = gpu_cb(0, sid, std::ptr::null(), 0, false);
+                    }
+                }
+            });
+        p
+    });
+    let (lock, cv) = &**pair;
+    if let Ok(mut dirty) = lock.lock() {
+        *dirty = true;
+        cv.notify_one();
+    }
+}
 
 /// Update iPhone Duo hinge angle (`0.0..=180.0` deg) and posture (`0..=2`).
 /// Lock-free and safe to call from NAPI or UI threads.
@@ -278,79 +409,51 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
     if (24..=240).contains(&hz) {
         PANEL_REFRESH_HZ.store(hz, Ordering::Release);
     }
-    let mut ios_root_for_reconfig: Option<PathBuf> = None;
-    if let Ok(mut reg) = registry_lock().try_write() {
-        if reg.loaded {
-            sync_display_timing(&mut reg);
-            ios_root_for_reconfig = reg.ios_root.clone();
-        }
-    }
     let new_w = PANEL_WIDTH.load(Ordering::Acquire);
     let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
-    let duo_panel_switched = crate::darwin::sysctl::is_iphone_duo()
+    let is_duo = crate::darwin::sysctl::is_iphone_duo();
+    if is_duo {
+        let unfolded = new_w > new_h;
+        PANEL_ON.store(!unfolded, Ordering::Release);
+        INNER_PANEL_ON.store(unfolded, Ordering::Release);
+    }
+    let duo_panel_switched = is_duo
         && prev_w >= 64
         && prev_h >= 64
         && (prev_w <= prev_h) != (new_w <= new_h);
+    let (loaded, ios_root_for_reconfig) = {
+        // A reader overlapping the one-shot panel switch must not lose its timings.
+        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+        if reg.loaded {
+            sync_display_timing(&mut reg);
+        }
+        (reg.loaded, reg.ios_root.clone())
+    };
     if duo_panel_switched {
-        let procs = super::vpm_proc::snapshot_processes();
-        let has_live_bb = procs.iter().any(|p| {
-            !p.exited
-                && p.pid > 1
-                && p.executable.rsplit('/').next() == Some("backboardd")
-        });
-        if has_live_bb {
-            if let Some(root) = ios_root_for_reconfig {
-                let mg_cache = root.join(
-                    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                );
-                let _ = std::fs::remove_file(&mg_cache);
-                let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-            }
-            let epoch = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let _ = std::thread::Builder::new()
-                .name("duo-reconfig".into())
-                .spawn(move || {
-                    // Debounce rapid hinge-slider drags before hot-reconfiguring display.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    // Guarantee IOKit display timing + MobileGestalt invalidation even if
-                    // `set_display_geometry`'s non-blocking `try_write()` contended.
-                    let reconfig_root = {
-                        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
-                        if reg.loaded {
-                            sync_display_timing(&mut reg);
-                        }
-                        reg.ios_root.clone()
-                    };
-                    if let Some(root) = reconfig_root {
-                        let mg_cache = root.join(
-                            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                        );
-                        let _ = std::fs::remove_file(&mg_cache);
-                        let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-                    }
-                    let snap = super::vpm_proc::snapshot_processes();
-                    for p in &snap {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(600));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    let snap2 = super::vpm_proc::snapshot_processes();
-                    for p in &snap2 {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("SpringBoard") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                });
+        // Invalidate stale MobileGestalt cache so the next launch picks up the
+        // new Duo panel geometry without killing live backboardd/SpringBoard
+        // (launchd does not reliably respawn SpringBoard after runningboardd
+        // kills it, which left the device stuck on a spinner forever).
+        if let Some(root) = ios_root_for_reconfig {
+            let mg_cache = root.join(
+                "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+            );
+            let _ = std::fs::remove_file(&mg_cache);
+            let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
+        }
+        let _ = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
+        if loaded {
+            // A stationary host produces no sensor edge. Wake the existing subscriber
+            // after releasing the registry lock (inject_hid_orientation reads it).
+            // On iPhone Duo (`DisplayRotation = 270` when unfolded), the upright wide-fold
+            // landscape layout is already native orientation `1` (Portrait); sending `3`
+            // rotates AxisAlignableSplit2007 an extra 90° CW into the bottom-right corner.
+            let orient = if is_duo { 1 } else if new_w > new_h { 3 } else { 1 };
+            inject_hid_orientation(orient, 0);
         }
     }
 }
+static INNER_PANEL_ON: AtomicBool = AtomicBool::new(true);
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
 static RINGER_ON: AtomicBool = AtomicBool::new(true);
 static CURRENT_ORIENTATION: AtomicU32 = AtomicU32::new(1); // UIDeviceOrientationPortrait
@@ -611,6 +714,9 @@ pub fn set_display_render_tier(tier: RenderScaleTier) {
 
 /// Query the active render resolution scale factor (`0.40..=1.00`).
 pub fn display_render_scale() -> f32 {
+    if super::sysctl::tv_guest().is_some() {
+        return 1.0;
+    }
     ensure_render_scale_from_env();
     let bits = RENDER_SCALE_BITS.load(Ordering::Acquire);
     if bits != 0 {
@@ -666,6 +772,8 @@ pub(crate) fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, 
         "iPad14,8" => (b"iPad Air 11-inch (M2)\0", 2360, None, b"pad\0"),
         "iPad16,1" => (b"iPad mini (A17 Pro)\0", 2266, None, b"pad\0"),
         "iPad13,18" => (b"iPad (10th gen)\0", 2360, None, b"pad\0"),
+        "AppleTV14,1" => (b"Apple TV 4K\0", 2160, None, b"tv\0"),
+        "HomeAccessory17,1" => (b"Apple HomeView\0", 1088, None, b"home\0"),
         "Watch7,1" | "Watch7,3" => (b"Apple Watch Series 9\0", 430, None, b"watch\0"),
         "Watch7,2" | "Watch7,4" => (b"Apple Watch Series 9\0", 484, None, b"watch\0"),
         "Watch7,5" => (b"Apple Watch Ultra 2\0", 502, None, b"watch\0"),
@@ -1176,17 +1284,18 @@ pub fn unregister_shared_event(pid: u32, port: u32, event_id: u64) {
 pub fn parse_swap_end_events(pid: u32, inband: &[u8]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let mut waits = Vec::new();
     let mut signals = Vec::new();
-    if inband.len() < 0x2d0 {
+    let delta = tv_swap_delta(super::sysctl::tv_guest(), inband.len());
+    if inband.len() < 0x2d0 + delta {
         return (waits, signals);
     }
     for slot in 0..5usize {
         let wait_port = u32::from_le_bytes(
-            inband[0x2a8 + 4 * slot..0x2a8 + 4 * slot + 4]
+            inband[0x2a8 + delta + 4 * slot..0x2a8 + delta + 4 * slot + 4]
                 .try_into()
                 .unwrap(),
         );
         let sig_port = u32::from_le_bytes(
-            inband[0x2bc + 4 * slot..0x2bc + 4 * slot + 4]
+            inband[0x2bc + delta + 4 * slot..0x2bc + delta + 4 * slot + 4]
                 .try_into()
                 .unwrap(),
         );
@@ -1235,6 +1344,7 @@ pub struct SimRegistry {
     pub nodes: Vec<RegNode>,
     pub dt_root: Option<usize>,
     pub battery_node: Option<usize>,
+    duo_panels: Option<[DuoPanel; 2]>,
 }
 
 static REGISTRY: OnceLock<RwLock<SimRegistry>> = OnceLock::new();
@@ -1273,6 +1383,8 @@ struct HidServiceBinding {
     owner_pid: u32,
     notify_port: u32,
     input_time_ns: u64,
+    /// IOMFB `DisplayID` this HID service is tagged with (Duo: 1 cover, 3 inner); 0 = untagged.
+    display_id: u32,
 }
 
 unsafe impl Send for HidServiceBinding {}
@@ -1558,6 +1670,13 @@ fn ensure_registry_loaded() {
     }
 
     post_process_registry(&mut reg);
+    if super::sysctl::tv_guest() == Some(TvGuest::HomeView) {
+        if let Some(bytes) = reg.ios_root.as_ref().and_then(|root| std::fs::read(root.join(USER_VOLUME_LABEL)).ok()) {
+            if let Some(label) = homeview_label(&bytes) {
+                set_homeview_label(&mut reg, label);
+            }
+        }
+    }
     reg.loaded = true;
 }
 
@@ -1769,6 +1888,7 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
             ("NormalModeHeight", OsValue::num32(h)),
             ("NormalModeWidth", OsValue::num32(w)),
             ("DotPitch", OsValue::num32(ppi)),
+            ("IOFBTransform", OsValue::num32(if w > h { 0 } else { 3 })),
             (
                 "TimingElements",
                 OsValue::Array(vec![OsValue::dict(vec![
@@ -1853,9 +1973,10 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         USAGE_DEVICE_ORIENTATION,
         false,
     );
+    let init_scale = u32::from(render_display_metrics().display_scale);
     let mut chosen_props = vec![(
         "display-scale".to_string(),
-        OsValue::data(3u32.to_le_bytes().to_vec()),
+        OsValue::data(init_scale.to_le_bytes().to_vec()),
     )];
     ensure_chosen_demoted_fuses(&mut chosen_props);
     let chosen = RegNode {
@@ -2027,37 +2148,24 @@ fn node_conforms(node: &RegNode, cls: &str) -> bool {
 }
 
 fn post_process_registry(reg: &mut SimRegistry) {
-    let ppi = PANEL_PPI.load(Ordering::Acquire);
-    let scale: u8 = if ppi > 0 && ppi < 260 { 2 } else { 3 };
+    let scale = render_display_metrics().display_scale;
     for n in &mut reg.nodes {
         if n.name == "chosen" {
             if let Some(d) = n.props.as_dict_mut() {
-                if scale != 3 {
-                    for (k, val) in d.iter_mut() {
-                        if k == "display-scale" {
-                            if let OsValue::Data(bytes) = val {
-                                if bytes.len() == 4 {
-                                    bytes[0] = scale;
-                                }
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "display-scale",
+                    OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                );
                 ensure_chosen_demoted_fuses(d);
             }
         } else if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
-                if scale != 3 {
-                    for (k, val) in d.iter_mut() {
-                        if k == "artwork-scale-factor" {
-                            if let OsValue::Data(bytes) = val {
-                                if bytes.len() == 4 {
-                                    bytes[0] = scale;
-                                }
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "artwork-scale-factor",
+                    OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                );
                 let machine = crate::darwin::sysctl::current_machine();
                 let (marketing, subtype, island_loc, idiom) =
                     device_profile_for_machine(&machine);
@@ -2102,6 +2210,9 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 let mut m_bytes = machine.as_bytes().to_vec();
                 m_bytes.push(0);
                 dict_set(d, "model", OsValue::data(m_bytes));
+                if TvGuest::from_model(&machine).is_some() {
+                    continue; // Keep the board list supplied by the device tree.
+                }
                 let mut compat = Vec::new();
                 compat.extend_from_slice(machine.as_bytes());
                 compat.push(0);
@@ -2114,9 +2225,14 @@ fn post_process_registry(reg: &mut SimRegistry) {
         if entry_from_path(reg, "IODeviceTree:/product").is_none() {
             let machine = crate::darwin::sysctl::current_machine();
             let (marketing, subtype, island_loc, idiom) = device_profile_for_machine(&machine);
+            let product: &[u8] = if TvGuest::from_model(&machine).is_some() {
+                marketing
+            } else {
+                b"iPhone\0"
+            };
             let mut prod_props = vec![
-                ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-                ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+                ("product-name", OsValue::data(product.to_vec())),
+                ("product-description", OsValue::data(product.to_vec())),
                 ("marketing-name", OsValue::data(marketing.to_vec())),
                 ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
                 (
@@ -2148,6 +2264,13 @@ fn post_process_registry(reg: &mut SimRegistry) {
             reg.nodes[dt_root].children.push(prod_idx);
         }
     }
+    reg.duo_panels = if crate::darwin::sysctl::is_iphone_duo()
+        && std::env::var("HM_DUO_DUAL_DISPLAY").as_deref() != Ok("0")
+    {
+        attach_duo_panels(reg)
+    } else {
+        None
+    };
     prune_unbacked_display_subsystems(reg);
     sync_display_timing(reg);
     size_disk(reg);
@@ -2248,6 +2371,66 @@ fn add_camera_services(reg: &mut SimRegistry) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DuoPanel {
+    node: usize,
+    index: usize,
+    width: u32,
+    height: u32,
+    rotation: u32,
+}
+
+fn dt_u32(node: &RegNode, key: &str) -> Option<u32> {
+    match node.props.get(key)? {
+        OsValue::Data(bytes) => Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?)),
+        other => other.integer()?.try_into().ok(),
+    }
+}
+
+// Upgrade existing single-shim registry.bin files in memory. The firmware
+// owns display-index, native rotation and inner canvas. Keep both services
+// stable across posture changes so existing IOConnect ports stay valid.
+fn attach_duo_panels(reg: &mut SimRegistry) -> Option<[DuoPanel; 2]> {
+    let subsystem = |name: &str| reg.nodes.iter().position(|n| {
+        n.name == name && n.props.get("device_type").is_some_and(|v| {
+            matches!(v, OsValue::Data(b) if b.strip_suffix(&[0]).unwrap_or(b) == b"display-subsystem")
+        })
+    });
+    let outer = subsystem("disp0")?;
+    let inner = subsystem("dispsec")?;
+    let panel = |idx, parent: usize, defaults: (u32, u32)| {
+        let display = reg.nodes.iter().find(|n| {
+            dt_u32(n, "display-index") == Some(idx) && n.props.get("surface-type").is_some()
+        })?;
+        let rotation = dt_u32(display, "display-rotation")?;
+        let width = dt_u32(&reg.nodes[parent], "canvas-width").unwrap_or(defaults.0);
+        let height = dt_u32(&reg.nodes[parent], "canvas-height").unwrap_or(defaults.1);
+        if !(64..=8192).contains(&width) || !(64..=8192).contains(&height) {
+            return None;
+        }
+        Some(DuoPanel { node: parent, index: idx as usize, width, height, rotation })
+    };
+    let mut panels = [panel(0, outer, (1398, 2034))?, panel(1, inner, (2007, 2853))?];
+    let shim = |parent: usize| reg.nodes[parent].children.iter().copied()
+        .find(|&i| reg.nodes[i].cls == "IOMobileFramebufferShim");
+    panels[0].node = shim(outer)?;
+    panels[1].node = match shim(inner) {
+        Some(existing) => existing,
+        None => {
+            let mut fb = reg.nodes[panels[0].node].clone();
+            fb.name = reg.nodes[inner].name.clone();
+            fb.parent = Some(inner);
+            fb.id = reg.nodes.iter().map(|n| n.id).max()?.checked_add(1)?;
+            fb.children.clear();
+            let id = reg.nodes.len();
+            reg.nodes.push(fb);
+            reg.nodes[inner].children.push(id);
+            id
+        }
+    };
+    Some(panels)
+}
+
 /// Remove secondary/external `device_type = "display-subsystem"` or
 /// `"ext-display-subsystem"` DeviceTree nodes (such as `dispsec` and `dispext0`
 /// on `iPhone19,4` / iPhone Duo) that have no backing `IOMobileFramebufferShim`
@@ -2323,38 +2506,72 @@ fn sync_display_timing(reg: &mut SimRegistry) {
     if w == 0 || h == 0 {
         return;
     }
-    for n in &mut reg.nodes {
-        if n.name == "chosen" {
-            if let Some(d) = n.props.as_dict_mut() {
-                for (k, val) in d.iter_mut() {
-                    if k == "display-scale" {
-                        if let OsValue::Data(bytes) = val {
-                            if bytes.len() == 4 {
-                                bytes[0] = metrics.display_scale;
-                            }
-                        }
+    if crate::darwin::sysctl::is_iphone_duo() {
+        // On iPhone Duo, DisplayExtendedProperties.DisplayRotation=270 already rotates
+        // the 2007x2853 inner panel into wide-fold landscape at orientation=1 (Portrait).
+        CURRENT_ORIENTATION.store(1u32, Ordering::Release);
+    }
+    let duo_inner_main = crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire);
+    if let Some(ps) = reg.duo_panels.as_mut() {
+        if duo_inner_main {
+            ps[0].width = 2007;
+            ps[0].height = 2853;
+            ps[0].rotation = 0;
+            ps[1].width = 1398;
+            ps[1].height = 2034;
+            ps[1].rotation = 0;
+        } else {
+            ps[0].width = 1398;
+            ps[0].height = 2034;
+            ps[0].rotation = 0;
+            ps[1].width = 2007;
+            ps[1].height = 2853;
+            ps[1].rotation = 0;
+        }
+    }
+    for (node, n) in reg.nodes.iter_mut().enumerate() {
+        if crate::darwin::sysctl::is_iphone_duo() && n.props.get("surface-type").is_some() {
+            if let Some(didx) = dt_u32(n, "display-index") {
+                if didx <= 1 {
+                    // Keep display-rotation = 0 so SpringBoard Home Screen and UIStatusBarWindow
+                    // (AxisAlignableSplit2007) share the exact same native coordinate system:
+                    // portrait 669x951 when upright, rotating to wide-fold 951x669 via host sensor.
+                    let rot = 0u32;
+                    if let Some(d) = n.props.as_dict_mut() {
+                        let val = match d.iter().find(|(k, _)| k == "display-rotation").map(|(_, v)| v) {
+                            Some(OsValue::Data(_)) => OsValue::data(rot.to_le_bytes().to_vec()),
+                            _ => OsValue::num32(rot),
+                        };
+                        dict_set(d, "display-rotation", val);
                     }
                 }
+            }
+        }
+        if n.name == "chosen" {
+            if let Some(d) = n.props.as_dict_mut() {
+                dict_set(
+                    d,
+                    "display-scale",
+                    OsValue::data(u32::from(metrics.display_scale).to_le_bytes().to_vec()),
+                );
             }
             continue;
         }
         if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
                 let scale = u32::from(metrics.display_scale);
-                for (k, val) in d.iter_mut() {
-                    if k == "artwork-scale-factor" {
-                        if let OsValue::Data(bytes) = val {
-                            if bytes.len() == 4 {
-                                bytes[0] = metrics.display_scale;
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "artwork-scale-factor",
+                    OsValue::data(scale.to_le_bytes().to_vec()),
+                );
                 if crate::darwin::sysctl::is_iphone_duo() {
                     let is_outer = PANEL_WIDTH.load(Ordering::Acquire)
                         <= PANEL_HEIGHT.load(Ordering::Acquire);
                     let corner_pt = if is_outer { 59u32 } else { 55u32 };
-                    let subtype = if is_outer { 2034u32 } else { 2853u32 };
+                    let subtype = 2034u32;
+                    let _ = is_outer;
                     dict_set(
                         d,
                         "artwork-device-subtype",
@@ -2373,13 +2590,38 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         let Some(props) = n.props.as_dict_mut() else {
             continue;
         };
+        let panel = reg.duo_panels.and_then(|ps| ps.into_iter().find(|p| p.node == node));
+        let (w, h, transform) = if let Some(p) = panel {
+            let uuid = if p.index == 0 {
+                "00000000-0000-0000-0000-000000000001"
+            } else {
+                "00000000-0000-0000-0000-000000000002"
+            };
+            // Xcode iPhone Duo screenIDs: outer LCD = 1 (main), inner LCD-1 = 3.
+            // ID 1 is the system main LCD, so it must belong to the outer panel.
+            dict_set(props, "DisplayID", OsValue::num32(if p.index == 0 { 1 } else { 3 }));
+            // Keep disp0 (p.index == 0) as the active main LCD (primary=false -> index 0)
+            // so QuartzCore always treats it as AppleInternalDisplay and applies
+            // DisplayExtendedProperties[0] (270 when unfolded -> 951x669 D77; 0 when folded -> 466x678 D76).
+            dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(u32::from(p.index == 0)));
+            dict_set(props, "primary", OsValue::Bool(p.index != 0));
+            dict_set(props, "external", OsValue::Bool(false));
+            dict_set(props, "DisplayUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "displayUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "IOMFBUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "unique-id", OsValue::String(uuid.to_string()));
+            dict_set(props, "BuiltIn", OsValue::Bool(true));
+            (p.width, p.height, p.rotation / 90)
+        } else {
+            (w, h, if w > h { 0 } else { 3 })
+        };
         dict_set(props, "NormalModeWidth", OsValue::num32(w));
         dict_set(props, "NormalModeHeight", OsValue::num32(h));
         dict_set(props, "DotPitch", OsValue::num32(ppi));
         dict_set(
             props,
             "IOFBTransform",
-            OsValue::num32(if w > h { 0 } else { 3 }),
+            OsValue::num32(transform),
         );
         if hz > 0 {
             dict_set(props, "IOMFBDisplayRefresh", iomfb_display_refresh_dict(hz));
@@ -2617,7 +2859,25 @@ fn add_virtual_services(reg: &mut SimRegistry) {
         });
         reg.nodes[platform].children.push(idx);
     }
-    if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
+    let tv = super::sysctl::tv_guest();
+    if tv == Some(TvGuest::AppleTv) {
+        // A fallback phone registry may already contain a digitizer.
+        for node in &mut reg.nodes {
+            if node.cls == "IOHIDEventDriver" && node.name == "touchscreen" {
+                node.planes = 0;
+                node.cls = "IOService".into();
+                node.chain.clear();
+            }
+        }
+        if !has_hid_usage(reg, 1, 6) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top, platform, "keyboard", "Keyboard", 1, 6, false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+    } else if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
         top += 1;
         let idx = reg.nodes.len();
         reg.nodes.push(make_hid_event_service_node(
@@ -2645,7 +2905,43 @@ fn add_virtual_services(reg: &mut SimRegistry) {
         ));
         reg.nodes[platform].children.push(idx);
     }
-    if super::sysctl::is_watchos() {
+    if reg.duo_panels.is_some() {
+        // Xcode's Duo simulator publishes one touchscreen HID service per display, each
+        // tagged with that display's ID/UUID (cover = 1, inner = 3). Events sent to the
+        // service of the inactive display are dropped, so tag + clone ours and let
+        // `inject_hid_touch` route to the active display's digitizer.
+        let tag = |node: &mut RegNode, id: u32, uuid: &str| {
+            if let Some(d) = node.props.as_dict_mut() {
+                dict_set(d, "DisplayID", OsValue::num32(id));
+                dict_set(d, "displayUUID", OsValue::String(uuid.to_string()));
+                dict_set(d, "DisplayUUID", OsValue::String(uuid.to_string()));
+                dict_set(d, "DisplayIntegrated", OsValue::Bool(true));
+            }
+        };
+        let touch_idx = reg.nodes.iter().position(|n| {
+            node_conforms(n, "IOHIDEventService")
+                && n.props.get("PrimaryUsagePage").and_then(|v| v.integer())
+                    == Some(u64::from(USAGE_PAGE_DIGITIZER))
+                && n.props.get("PrimaryUsage").and_then(|v| v.integer())
+                    == Some(u64::from(USAGE_TOUCH_SCREEN))
+                && n.props.get("DisplayID").is_none()
+        });
+        if let Some(ti) = touch_idx {
+            top += 1;
+            let mut inner = reg.nodes[ti].clone();
+            inner.id = top;
+            inner.name = "touchscreen".to_string();
+            inner.children.clear();
+            tag(&mut inner, 3, "00000000-0000-0000-0000-000000000002");
+            reg.nodes[ti].name = "mainTouchscreen".to_string();
+            tag(&mut reg.nodes[ti], 1, "00000000-0000-0000-0000-000000000001");
+            let parent = inner.parent.unwrap_or(platform);
+            let idx = reg.nodes.len();
+            reg.nodes.push(inner);
+            reg.nodes[parent].children.push(idx);
+        }
+    }
+    if tv.is_some() || super::sysctl::is_watchos() {
         // Strip phone-only motion HID services from pre-built watchOS registries
         // (matching iDroid fwprep/registry.go: a watch only publishes touchscreen + buttons).
         const WATCH_DROP_HID_NAMES: &[&str] = &[
@@ -2665,6 +2961,15 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             }
         }
     } else {
+        let hinge = hid::hinge::USAGE;
+        if reg.duo_panels.is_some() && !has_hid_usage(reg, hinge.page, hinge.usage) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top, platform, "hinge", "HingeAngle", hinge.page, hinge.usage, false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
         if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
             top += 1;
             let idx = reg.nodes.len();
@@ -3566,6 +3871,55 @@ fn overlay_live_battery(props: &OsValue) -> OsValue {
     snap
 }
 
+// In the extended TV SwapEnd payload the layer IDs and event ports
+// move together. The 64-bit event values stay in the fixed prefix.
+fn tv_swap_delta(tv: Option<TvGuest>, len: usize) -> usize {
+    if tv.is_some() && len >= 0xec { 0x40 } else { 0 }
+}
+
+fn homeview_label(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() != 36 || !bytes.iter().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() }
+    }) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+const USER_VOLUME_LABEL: &str = "private/var/db/.harmonios-user-volume";
+
+fn set_homeview_label(reg: &mut SimRegistry, label: &str) {
+    for node in &mut reg.nodes {
+        if node.cls == "AppleAPFSVolume" && node.name == "Guest" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(props, "FullName", OsValue::str(label));
+            }
+        }
+    }
+}
+
+// HomeView has one directory-backed user. Serialize creation with the registry
+// lock and retain the name under this VM's writable Data directory.
+fn create_homeview_volume(reg: &mut SimRegistry, request: &[u8]) -> Result<u32, i32> {
+    if request.len() != 504 || !request.starts_with(b"apfsuuid") || request[92] != 0 {
+        return Err(K_IO_RETURN_BAD_ARGUMENT);
+    }
+    let label = homeview_label(&request[56..92]).ok_or(K_IO_RETURN_BAD_ARGUMENT)?;
+    let path = reg.ios_root.as_ref().ok_or(K_IO_RETURN_NOT_FOUND)?.join(USER_VOLUME_LABEL);
+    match std::fs::read(&path) {
+        Ok(old) if old == label.as_bytes() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|_| K_IO_RETURN_NO_SPACE)?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, label).and_then(|_| std::fs::rename(tmp, path))
+                .map_err(|_| K_IO_RETURN_NO_SPACE)?;
+        }
+        _ => return Err(K_IO_RETURN_NO_SPACE),
+    }
+    set_homeview_label(reg, label);
+    Ok(7)
+}
+
 fn node_props_snapshot(reg: &SimRegistry, idx: usize) -> OsValue {
     if reg.battery_node == Some(idx) {
         overlay_live_battery(&reg.nodes[idx].props)
@@ -3885,10 +4239,14 @@ fn lookup_handle(process: &Process, port: u32) -> Option<IoHandle> {
     if port == process.io_display_service_port.load(Ordering::Acquire) {
         ensure_registry_loaded();
         let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+        let active_idx = usize::from(
+            crate::darwin::sysctl::is_iphone_duo()
+                && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
+        );
         let idx = reg
-            .nodes
-            .iter()
-            .position(|n| n.cls == "IOMobileFramebufferShim")
+            .duo_panels
+            .and_then(|ps| ps.into_iter().find(|p| p.index == active_idx).map(|p| p.node))
+            .or_else(|| reg.nodes.iter().position(|n| n.cls == "IOMobileFramebufferShim"))
             .unwrap_or(0);
         return Some(IoHandle::Object { node: idx });
     }
@@ -3932,7 +4290,7 @@ pub(crate) fn user_client_trap(
 
 use super::hid::{
     self, HidDeviceMotionEvent, HidDigitizerElement, HidDigitizerEventData, HidEventHeader,
-    HidKeyboardElement, HidKeyboardEventData, HidOrientationElement, HidOrientationEventData,
+    HidKeyboardElement, HidKeyboardEventData,
     HidWirePacket,
 };
 
@@ -3967,6 +4325,7 @@ fn ensure_hid_service_locked<'a>(
         owner_pid: 0,
         notify_port: 0,
         input_time_ns: 0,
+        display_id: props.get("DisplayID").and_then(|v| v.integer()).unwrap_or(0) as u32,
     });
     hid.services.last_mut().unwrap()
 }
@@ -4174,10 +4533,18 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         } else {
             None
         };
-        let Some(svc_idx) = hid
+        let is_touch = |s: &HidServiceBinding| {
+            s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN
+        };
+        // iPhone Duo: disp0 (DisplayID = 1, mainTouchscreen) is always the active
+        // primary display in both folded and unfolded postures.
+        let active_display_id: u32 = 1;
+        let routed = hid
             .services
             .iter()
-            .position(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
+            .position(|s| is_touch(s) && s.display_id == active_display_id)
+            .or_else(|| hid.services.iter().position(|s| is_touch(s) && s.display_id == 0));
+        let Some(svc_idx) = routed.or_else(|| hid.services.iter().position(|s| is_touch(s)))
         else {
             if let Some((owner_pid, notify_port, msg)) = orient_notify {
                 drop(hid);
@@ -4340,7 +4707,9 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
         if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             RINGER_ON.store(down, Ordering::Release);
         }
-        let target_pair = if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
+        let target_pair = if usage_page == 0x07 && super::sysctl::tv_guest() == Some(TvGuest::AppleTv) {
+            (1, 6) // Generic Desktop / Keyboard
+        } else if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             (USAGE_PAGE_TELEPHONY, USAGE_TELEPHONY_PHONE)
         } else {
             (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL)
@@ -4367,6 +4736,47 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
             notify_port,
             msg,
         );
+    }
+}
+
+// Neither the ArkUI slider nor a guest IOConnect callback should wait for
+// Mach IPC. Coalesce bursts by reading the latest angle on the worker.
+fn schedule_hinge_sample() {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("hm-hinge".into())
+            .spawn(move || {
+                let mut previous: Option<(u64, f64)> = None;
+                while rx.recv().is_ok() {
+                    let angle = f64::from(DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire)) / 1000.;
+                    let pending = {
+                        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(svc) = hid.services.iter_mut().find(|s| {
+                            hid::hinge::USAGE.matches(s.usage_page, s.usage)
+                        }) else { continue };
+                        let ts = mach_time_of(&mut svc.input_time_ns, 0);
+                        let now = svc.input_time_ns;
+                        let speed = previous.map_or(0., |(t, a)| {
+                            let dt = now.saturating_sub(t);
+                            if (1_000_000..=250_000_000).contains(&dt) && angle > 0. && angle < 180. {
+                                (angle - a) * 1e9 / dt as f64
+                            } else { 0. }
+                        });
+                        previous = Some((now, angle));
+                        let pkt = hid::hinge::sample(ts, svc.node_id, angle, speed);
+                        hid_enqueue_bytes(svc, pkt.as_wire_bytes(), true)
+                    };
+                    if let Some((pid, port, msg)) = pending {
+                        let _ = crate::mach_hub::MachHub::global()
+                            .send_kernel_notification(pid, port, msg);
+                    }
+                }
+            }).ok().map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.try_send(());
     }
 }
 
@@ -4407,12 +4817,32 @@ pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 /// Inject a device orientation event (`1`=portrait, `2`=portrait upside down,
 /// `3`=landscape right, `4`=landscape left, `5`=face up, `6`=face down) into
 /// the registered `orientation` HID event service (`USAGE_PAGE_SENSOR / 0x8A`).
+fn panel_orientation(raw: u32, duo_inner: bool, previous: u32) -> u32 {
+    let clamped = raw.clamp(1, 6);
+    if duo_inner && matches!(clamped, 5 | 6) {
+        // A flat host has no in-plane gravity vector; retain the last active
+        // orientation (defaulting to Portrait=1, which is upright wide-fold
+        // under DisplayExtendedProperties.DisplayRotation=270).
+        return if matches!(previous, 1..=4) {
+            previous
+        } else {
+            1
+        };
+    }
+    clamped
+}
+
 pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32, u32) {
-    let orient = orientation.clamp(1, 6);
+    ensure_registry_loaded();
+    let orient = panel_orientation(
+        orientation,
+        crate::darwin::sysctl::is_iphone_duo()
+            && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
+        CURRENT_ORIENTATION.load(Ordering::Acquire),
+    );
     CURRENT_ORIENTATION.store(orient, Ordering::Release);
     // Native `locationd` replacement: publish the device orientation to UIKit clients.
     let _ = crate::services::locationd::publish_device_orientation(orient);
-    ensure_registry_loaded();
     let (pending_notify, q_head, q_tail, q_pid) = {
         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(o_idx) = hid
@@ -5038,11 +5468,21 @@ fn boost_thread_qos_interactive() {
 
 struct PendingAsyncSwap {
     swap_id: u32,
+    display: u8,
+    rotation_deg: u16,
     layers: [u32; 4],
     waits: Vec<(u64, u64)>,
     signals: Vec<(u64, u64)>,
     panel_w: u32,
     panel_h: u32,
+}
+
+#[inline]
+fn is_active_duo_display(display: u8) -> bool {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return true;
+    }
+    display == 0
 }
 
 static ASYNC_SWAP_QUEUE: OnceLock<(Mutex<std::collections::VecDeque<PendingAsyncSwap>>, Condvar)> = OnceLock::new();
@@ -5078,13 +5518,18 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                             let _ = wait_shared_event(*ev_id, *wait_val, 1000);
                         }
                     }
-                    present_iosurface_layers(
-                        None,
-                        item.swap_id,
-                        &item.layers,
-                        item.panel_w,
-                        item.panel_h,
-                    );
+                    record_duo_panel_surface(item.display, &item.layers);
+                    if is_active_duo_display(item.display) {
+                        #[cfg(all(feature = "metal-renderer", not(windows)))]
+                        crate::ohos_swapchain::set_source_rotation_deg(u32::from(item.rotation_deg));
+                        present_iosurface_layers(
+                            None,
+                            item.swap_id,
+                            &item.layers,
+                            item.panel_w,
+                            item.panel_h,
+                        );
+                    }
                     for (ev_id, sig_val) in &item.signals {
                         let _ = signal_shared_event(*ev_id, *sig_val);
                     }
@@ -5103,7 +5548,7 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
         // bandwidth on frames popped & discarded here during folder open).
         if !guard.is_empty() {
             let (g, _) = cv
-                .wait_timeout_while(guard, std::time::Duration::from_millis(24), |q| {
+                .wait_timeout_while(guard, std::time::Duration::from_millis(8), |q| {
                     !q.is_empty()
                 })
                 .unwrap_or_else(|e| e.into_inner());
@@ -5219,6 +5664,8 @@ fn present_iosurface_swap(swap_id: u32, surface_id: u32) {
     }
     let cb: PresentSurfaceCallback = unsafe { std::mem::transmute(raw_cb) };
     let _ = crate::iosurface::table().with_surface_pixels(surface_id, |props, pixels| {
+        #[cfg(all(feature = "metal-renderer", not(windows)))]
+        crate::ohos_swapchain::record_source_orientation(props.width > props.height);
         cb(
             swap_id,
             surface_id,
@@ -5435,8 +5882,20 @@ fn serve_iokit_request(
             };
             let found = {
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
-                match_all(&reg, &m)
+                let mut found = match_all(&reg, &m);
+                // backboardd treats the first framebuffer returned as the main
+                // LCD, so always list the outer panel (DisplayID 1) first.
+                if crate::darwin::sysctl::is_iphone_duo()
+                    && found.len() >= 2
+                    && found.iter().all(|&i| reg.nodes[i].cls == "IOMobileFramebufferShim")
+                {
+                    found.sort_by_key(|&i| dt_u32(&reg.nodes[i], "DisplayID").unwrap_or(u32::MAX));
+                }
+                found
             };
+            if m.get("IOProviderClass").and_then(|v| v.as_str()).is_some_and(|s| s.contains("Framebuffer")) {
+                super::xpc::console_line(process, format_args!("SimFB match pid={} id={} {m:?} {found:?}", process.pid, rq.id));
+            }
             if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                 eprintln!(
                     "[iokit_sim] matching pid={} id={} query={m:?} -> count={}",
@@ -5888,6 +6347,14 @@ fn serve_iokit_request(
                             unsafe { hm_hw_log_str(cs.as_ptr()); }
                         }
                     }
+                }
+            }
+            if nm.starts_with("IOMFBDisplay") || nm == "primary" || nm == "DisplayID" {
+                static QUERIES: AtomicU32 = AtomicU32::new(0);
+                if QUERIES.fetch_add(1, Ordering::Relaxed) < 70 {
+                    super::xpc::console_line(process, format_args!(
+                        "SimFB property pid={} node={idx} key={nm} found={}",
+                        process.pid, found_val.is_some()));
                 }
             }
             let Some(val) = found_val else {
@@ -6369,6 +6836,9 @@ fn serve_iokit_request(
                 return Some(out);
             }
             svc.guest_mappings.insert(process.pid, guest_addr);
+            if hid::hinge::USAGE.matches(svc.usage_page, svc.usage) && svc.notify_port != 0 {
+                schedule_hinge_sample();
+            }
             out.push_u64(guest_addr);
             out.push_u64(HID_QUEUE_BYTES);
             Some(out)
@@ -6409,6 +6879,11 @@ fn serve_iokit_request(
                         let svc = ensure_hid_service_locked(&mut hid, &reg, node);
                         svc.owner_pid = process.pid;
                         svc.notify_port = port;
+                        if hid::hinge::USAGE.matches(svc.usage_page, svc.usage) && port != 0
+                            && !svc.host_queue.is_null()
+                        {
+                            schedule_hinge_sample();
+                        }
                     }
                     super::xpc::console_line(
                         process,
@@ -6595,7 +7070,7 @@ fn serve_iokit_request(
                 (rd.u64()?, rd.u64()?)
             };
 
-            let (cls, conforms_smc, conforms_hid_ev, primary_page, primary_usage, node_id) = {
+            let (cls, conforms_smc, conforms_hid_ev, primary_page, primary_usage, node_id, fb_panel) = {
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 let Some(n) = reg.nodes.get(node) else {
                     out.ret = K_IO_RETURN_BAD_ARGUMENT;
@@ -6618,6 +7093,7 @@ fn serve_iokit_request(
                     page,
                     usage,
                     n.id,
+                    reg.duo_panels.and_then(|ps| ps.into_iter().find(|p| p.node == node)),
                 )
             };
 
@@ -6727,14 +7203,25 @@ fn serve_iokit_request(
                 if out.ret != 0 {
                     return Some(out);
                 }
+            } else if cls == "AppleAPFSContainer" && selector == 0 && inband_out == 4
+                && super::sysctl::tv_guest() == Some(TvGuest::HomeView)
+            {
+                let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+                match create_homeview_volume(&mut reg, &inband) {
+                    Ok(index) => obytes[..4].copy_from_slice(&index.to_le_bytes()),
+                    Err(code) => {
+                        out.ret = code;
+                        return Some(out);
+                    }
+                }
             } else if cls == "AppleAPFSContainer"
                 && selector == 9
                 && inband.len() >= 4
                 && inband_out >= 2
             {
                 let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap()) as usize;
-                const ROLES: [u16; 7] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140];
-                if idx >= ROLES.len() {
+                const ROLES: [u16; 8] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140, 2];
+                if idx >= ROLES.len() || (idx == 7 && super::sysctl::tv_guest() != Some(TvGuest::HomeView)) {
                     out.ret = K_IO_RETURN_NOT_FOUND;
                     return Some(out);
                 }
@@ -6854,8 +7341,16 @@ fn serve_iokit_request(
                     );
                 }
                 let metrics = render_display_metrics();
-                let pw = metrics.render_width;
-                let ph = metrics.render_height;
+                let (pw, ph) = fb_panel.map(|p| (p.width, p.height))
+                    .unwrap_or((metrics.render_width, metrics.render_height));
+                let display = fb_panel.map(|p| p.index).unwrap_or(0);
+                let rotation_deg = fb_panel.map(|p| p.rotation as u16).unwrap_or(0);
+                let panel_on = if display == 1 { &INNER_PANEL_ON } else { &PANEL_ON };
+                if fb_panel.is_some() && matches!(selector, 8 | 12 | 25) {
+                    super::xpc::console_line(process, format_args!(
+                        "SimFB panel pid={} display={display} {pw}x{ph} selector={selector} input={:?}",
+                        process.pid, scalars.first()));
+                }
                 let ppi = metrics.effective_ppi;
                 if selector == 8 && scalar_out >= 2 {
                     oscal[0] = pw as u64;
@@ -6868,7 +7363,7 @@ fn serve_iokit_request(
                     obytes[0..4].copy_from_slice(&w_mm.to_le_bytes());
                     obytes[4..8].copy_from_slice(&h_mm.to_le_bytes());
                 } else if selector == 12 && !scalars.is_empty() {
-                    PANEL_ON.store(scalars[0] != 0, Ordering::Release);
+                    panel_on.store(scalars[0] != 0, Ordering::Release);
                 } else if selector == 18 && scalar_out >= 1 {
                     oscal[0] = 1;
                 } else if selector == 19 && scalar_out >= 1 {
@@ -6893,7 +7388,7 @@ fn serve_iokit_request(
                 } else if selector == 20 && scalar_out >= 1 {
                     oscal[0] = super::ns_to_mach_ticks(VSYNC_PERIOD_NS.load(Ordering::Acquire));
                 } else if selector == 25 && scalar_out >= 1 {
-                    oscal[0] = u64::from(PANEL_ON.load(Ordering::Acquire));
+                    oscal[0] = u64::from(panel_on.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     let sid = SWAP_COUNTER
                         .fetch_add(1, Ordering::Relaxed)
@@ -6906,9 +7401,9 @@ fn serve_iokit_request(
                     }
                     oscal[0] = sid as u64;
                 } else if selector == 5 {
-                    static SWAP_END_LOGS: AtomicU32 = AtomicU32::new(0);
+                    static SWAP_END_LOGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
                     if inband.len() >= 0xac {
-                        let mut base_off = 0x98usize;
+                        let mut base_off = 0x98 + tv_swap_delta(super::sysctl::tv_guest(), inband.len());
                         let mut swap_id =
                             u32::from_le_bytes(inband[base_off..base_off + 4].try_into().unwrap());
                         let mut layers = [0u32; 4];
@@ -6919,7 +7414,7 @@ fn serve_iokit_request(
                         }
                         // iOS 27.3 (24C69) shifts IOMobileFramebuffer SwapEnd swap_id/layers
                         // by +0x40 (from 0x98 to 0xd8) inside the 2096-byte struct.
-                        if swap_id == 0 && layers == [0; 4] && inband.len() >= 0xec {
+                        if base_off == 0x98 && swap_id == 0 && layers == [0; 4] && inband.len() >= 0xec {
                             let alt_off = 0xd8usize;
                             let alt_swap_id = u32::from_le_bytes(
                                 inband[alt_off..alt_off + 4].try_into().unwrap(),
@@ -6937,11 +7432,31 @@ fn serve_iokit_request(
                             }
                         }
                         let (waits, signals) = parse_swap_end_events(process.pid, &inband);
-                        if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        if SWAP_END_LOGS[display].fetch_add(1, Ordering::Relaxed) < 8 {
+                            let mode_dbg = decide_scanout_mode(
+                                &layers,
+                                SYSTEM_OVERLAY_COUNT.load(Ordering::Acquire),
+                                pw,
+                                ph,
+                            );
+                            let mode_str = match mode_dbg {
+                                Some(ScanoutMode::DirectScanout { surface_id }) => {
+                                    format!("Direct({surface_id})")
+                                }
+                                Some(ScanoutMode::GpuComposite {
+                                    base_surface_id,
+                                    overlay_count,
+                                    ..
+                                }) => format!("GpuComp({base_surface_id}+{overlay_count})"),
+                                Some(ScanoutMode::LegacyCpuFallback { surface_id }) => {
+                                    format!("CpuFallback({surface_id})")
+                                }
+                                None => "None".to_string(),
+                            };
                             super::xpc::console_line(
                                 process,
                                 format_args!(
-                                    "SimFB SwapEnd: pid={} swap={swap_id} off={base_off:#x} in_b={} layers={:?} waits={} signals={}",
+                                    "SimFB SwapEnd: pid={} display={display} swap={swap_id} off={base_off:#x} in_b={} layers={:?} mode={mode_str} waits={} signals={}",
                                     process.pid,
                                     inband.len(),
                                     layers,
@@ -6954,6 +7469,8 @@ fn serve_iokit_request(
                         if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) != 0 {
                             enqueue_async_swap(PendingAsyncSwap {
                                 swap_id,
+                                display: display as u8,
+                                rotation_deg,
                                 layers,
                                 waits,
                                 signals,
@@ -6964,12 +7481,16 @@ fn serve_iokit_request(
                             for (ev_id, wait_val) in waits {
                                 let _ = wait_shared_event(ev_id, wait_val, 1000);
                             }
-                            present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
+                            if is_active_duo_display(display as u8) {
+                                #[cfg(all(feature = "metal-renderer", not(windows)))]
+                                crate::ohos_swapchain::set_source_rotation_deg(u32::from(rotation_deg));
+                                present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
+                            }
                             for (ev_id, sig_val) in signals {
                                 let _ = signal_shared_event(ev_id, sig_val);
                             }
                         }
-                    } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    } else if SWAP_END_LOGS[display].fetch_add(1, Ordering::Relaxed) < 8 {
                         super::xpc::console_line(
                             process,
                             format_args!(
@@ -7289,37 +7810,25 @@ fn serve_iokit_request(
                 oscal[0] = 1;
             } else if conforms_hid_ev {
                 if selector == 2 {
-                    if primary_page == USAGE_PAGE_SENSOR
+                    let hinge = hid::hinge::USAGE.matches(primary_page, primary_usage)
+                        && scalars.first().copied() == Some(u64::from(hid::hinge::EVENT_TYPE));
+                    let orientation = primary_page == USAGE_PAGE_SENSOR
                         && primary_usage == USAGE_DEVICE_ORIENTATION
-                        && scalars.first().copied() == Some(10)
-                    {
-                        let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
-                        let oelem = HidOrientationElement {
-                            h: HidEventHeader {
-                                timestamp: super::ns_to_mach_ticks(monotonic_now_ns()),
-                                sender: node_id,
-                                options: 1,
-                                attribute_length: 0,
-                                event_count: 1,
-                            },
-                            e: HidOrientationEventData {
-                                size: std::mem::size_of::<HidOrientationEventData>() as u32,
-                                event_type: 10, // kIOHIDEventTypeOrientation
-                                options: 0,
-                                depth: 0,
-                                reserved: [0; 3],
-                                usage: 100 + orient,
-                                unused: [0; 3],
-                                orientation_type: 1,
-                            },
+                        && scalars.first().copied() == Some(10);
+                    if hinge || orientation {
+                        let ts = super::ns_to_mach_ticks(monotonic_now_ns());
+                        let (hinge_pkt, orient_pkt);
+                        let raw = if hinge {
+                            let angle = f64::from(DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire)) / 1000.;
+                            hinge_pkt = hid::hinge::sample(ts, node_id, angle, 0.);
+                            hinge_pkt.as_wire_bytes()
+                        } else {
+                            orient_pkt = hid::orientation::build_element(
+                                ts, node_id, CURRENT_ORIENTATION.load(Ordering::Acquire),
+                            );
+                            orient_pkt.as_wire_bytes()
                         };
-                        let elem_size = std::mem::size_of::<HidOrientationElement>();
-                        let raw = unsafe {
-                            std::slice::from_raw_parts(
-                                (&oelem as *const HidOrientationElement).cast::<u8>(),
-                                elem_size,
-                            )
-                        };
+                        let elem_size = raw.len();
                         if ool_out_addr != 0 && ool_out_cap > 0 {
                             if ool_out_cap < elem_size as u64 {
                                 out.ret = K_IO_RETURN_BAD_ARGUMENT;
@@ -7669,10 +8178,22 @@ pub unsafe extern "C" fn hm_sim_get_render_geometry(
 pub unsafe extern "C" fn hm_iokit_hid_queue_state(out_head: *mut u32, out_tail: *mut u32) {
     let hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (mut h, mut t) = (0u32, 0u32);
+    let want_display: u32 = if crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire)
+    {
+        3
+    } else {
+        1
+    };
+    let is_touch = |s: &&HidServiceBinding| {
+        s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN
+    };
     if let Some(svc) = hid
         .services
         .iter()
-        .find(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
+        .filter(is_touch)
+        .find(|s| s.display_id == want_display)
+        .or_else(|| hid.services.iter().find(|s| is_touch(s)))
     {
         if !svc.host_queue.is_null() {
             h = (*(svc.host_queue.add(1) as *const AtomicU32)).load(Ordering::Acquire);
@@ -7809,6 +8330,39 @@ pub extern "C" fn hm_iokit_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 #[no_mangle]
 pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
     set_duo_hinge_state(angle_deg, posture);
+    #[cfg(not(test))]
+    {
+        schedule_hinge_sample();
+        schedule_duo_case_represent();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_is_iphone_duo() -> bool {
+    crate::darwin::sysctl::is_iphone_duo()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_duo_touch_rotation() -> u32 {
+    DUO_TOUCH_ROT_DEG.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_get_duo_touch_rect(out_rect: *mut f32) -> bool {
+    if out_rect.is_null() {
+        return false;
+    }
+    if let Some(rect) = duo_touch_rect() {
+        unsafe {
+            *out_rect.add(0) = rect[0];
+            *out_rect.add(1) = rect[1];
+            *out_rect.add(2) = rect[2];
+            *out_rect.add(3) = rect[3];
+        }
+        true
+    } else {
+        false
+    }
 }
 
 #[no_mangle]
@@ -7818,6 +8372,32 @@ pub extern "C" fn hm_iokit_set_duo_crease(x: f32, y: f32, w: f32, h: f32) {
 
 #[no_mangle]
 pub extern "C" fn hm_iokit_set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
+    // This call comes from ArkUI. A live posture switch can block behind an
+    // IOKit reader or Mach IPC. Serialize the work off the application's UI
+    // thread, keeping the latest request if several arrive while it is busy.
+    #[cfg(not(test))]
+    {
+        type Geometry = (u32, u32, u32, u32);
+        static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Geometry>>> =
+            std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("hm-panel".into())
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let (w, h, p, rate) = rx.try_iter().last().unwrap_or(first);
+                        set_display_geometry(w, h, p, rate);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = tx {
+            let _ = tx.send((width_px, height_px, ppi, hz));
+            return;
+        }
+    }
     set_display_geometry(width_px, height_px, ppi, hz);
 }
 
@@ -8167,6 +8747,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duo_secondary_canvas_is_backed_before_pruning() {
+        let mut reg = SimRegistry::default();
+        if let Some(path) = std::env::var_os("HM_TEST_DUO_REGISTRY") {
+            let root = parse_os_binary(&std::fs::read(path).unwrap()).unwrap();
+            add_node_recursive(&mut reg, &root, None);
+        } else {
+            build_fallback_minimal_registry(&mut reg);
+            assert!(attach_duo_panels(&mut reg).is_none());
+            let outer = reg.nodes.iter().position(|n| n.name == "disp0").unwrap();
+            let fb = reg.nodes.iter().position(|n| n.cls == "IOMobileFramebufferShim").unwrap();
+            let mut inner = reg.nodes[outer].clone();
+            inner.name = "dispsec".into();
+            let props = inner.props.as_dict_mut().unwrap();
+            dict_set(props, "canvas-width", OsValue::data(2007u32.to_le_bytes().to_vec()));
+            dict_set(props, "canvas-height", OsValue::num32(2853));
+            reg.nodes.push(inner);
+            reg.nodes[outer].children.push(fb);
+            for i in 0..2 {
+                let mut display = reg.nodes[outer].clone();
+                display.name = format!("display{i}");
+                display.props = OsValue::dict(vec![
+                    ("display-index", OsValue::num32(i)),
+                    ("surface-type", OsValue::num32(i + 1)),
+                    ("display-rotation", OsValue::num32(i * 270)),
+                ]);
+                reg.nodes.push(display);
+            }
+        }
+        let panels = attach_duo_panels(&mut reg).unwrap();
+        reg.duo_panels = Some(panels);
+        prune_unbacked_display_subsystems(&mut reg);
+        sync_display_timing(&mut reg);
+        assert_ne!(reg.nodes[panels[0].node].id, reg.nodes[panels[1].node].id);
+        for (p, (w, h, transform)) in panels.into_iter().zip([(1398, 2034, 0), (2007, 2853, 3)]) {
+            let fb = &reg.nodes[p.node];
+            assert_eq!(dt_u32(fb, "NormalModeWidth"), Some(w));
+            assert_eq!(dt_u32(fb, "NormalModeHeight"), Some(h));
+            assert_eq!(dt_u32(fb, "IOFBTransform"), Some(transform));
+        }
+        let count = reg.nodes.len();
+        assert_eq!(attach_duo_panels(&mut reg).unwrap()[1].node, panels[1].node);
+        assert_eq!(reg.nodes.len(), count);
+    }
+
+    #[test]
+    fn duo_inner_orientation_survives_flat_host_samples() {
+        for raw in 1..=6 {
+            assert_eq!(panel_orientation(raw, false, 3), raw);
+        }
+        for (raw, expected) in [(1, 3), (2, 4), (3, 3), (4, 4), (5, 3), (6, 3)] {
+            assert_eq!(panel_orientation(raw, true, 1), expected);
+        }
+        assert_eq!(panel_orientation(5, true, 4), 4);
+        assert_eq!(panel_orientation(6, true, 4), 4);
+    }
+
+    #[test]
     fn fallback_registry_publishes_core_simulator_services_and_keys() {
         let mut reg = SimRegistry::default();
         build_fallback_minimal_registry(&mut reg);
@@ -8280,6 +8917,34 @@ mod tests {
         surf_table().release_global(base_id);
         surf_table().release_global(overlay_id);
         surf_table().release_global(cpu_only_id);
+    }
+
+    #[test]
+    fn tv_guest_swap_layout_and_display_profiles() {
+        assert_eq!(tv_swap_delta(None, 0x830), 0);
+        for model in ["AppleTV14,1", "HomeAccessory17,1"] {
+            let tv = TvGuest::from_model(model);
+            assert_eq!(tv_swap_delta(tv, 0xac), 0);
+            assert_eq!(tv_swap_delta(tv, 0x830), 0x40);
+            let (w, h, ppi) = harmonios_format::iokit_registry::builtin_panel_for_model(model).unwrap();
+            let metrics = compute_scaled_framebuffer_dims(w, h, ppi, 1.0);
+            assert_eq!((metrics.render_width, metrics.render_height, metrics.display_scale), (w, h, 2));
+        }
+    }
+
+    #[test]
+    fn homeview_volume_validates_and_preserves_persona() {
+        let root = std::env::temp_dir().join(format!("hm-home-volume-{}", std::process::id()));
+        let mut reg = SimRegistry { ios_root: Some(root.clone()), ..Default::default() };
+        let mut req = [0; 504];
+        req[..8].copy_from_slice(b"apfsuuid");
+        assert_eq!(create_homeview_volume(&mut reg, &req), Err(K_IO_RETURN_BAD_ARGUMENT));
+        req[56..92].copy_from_slice(b"abcd1234-1234-1234-abcd-001122334455");
+        assert_eq!(create_homeview_volume(&mut reg, &req), Ok(7));
+        assert_eq!(create_homeview_volume(&mut reg, &req), Ok(7));
+        req[56] = b'0';
+        assert_eq!(create_homeview_volume(&mut reg, &req), Err(K_IO_RETURN_NO_SPACE));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -44,6 +44,15 @@ struct HmPagerGlobalConfig {
     bool sparseMprotect = true;
 };
 
+constexpr uint64_t kReclaimEmergencyRssMb = 2950;
+
+// Use the actual interval between successful samples, including subsecond ticks.
+constexpr uint64_t ReclaimMajorFaultsPerSec(int64_t previous, int64_t current,
+    uint64_t previousMs, uint64_t nowMs) {
+    if (current <= previous || nowMs <= previousMs) return 0;
+    return static_cast<uint64_t>(current - previous) * 1000 / (nowMs - previousMs);
+}
+
 // Pure adaptive reclaim policy for HarmonyOS hosts where RSS_THRESHOLD_KILLER
 // can terminate a foreground process around 3.6-3.8 GB total RSS.
 // Reclaims only clean/flushed pager pages (MADV_PAGEOUT) without killing guest
@@ -61,7 +70,7 @@ constexpr HmReclaimPlan EvaluateReclaimPlan(uint64_t vmRssMb, uint64_t pssMb, ui
     HmPagerReclaimMode mode, uint64_t cfgBudgetMb, uint64_t cfgColdIdleSec) {
     HmReclaimPlan plan;
     if (mode == HmPagerReclaimMode::None) { plan.skip = true; return plan; }
-    plan.emergency = vmRssMb >= 2950;
+    plan.emergency = vmRssMb >= kReclaimEmergencyRssMb;
     if (mode != HmPagerReclaimMode::Adaptive) {
         plan.pressure = plan.emergency ? 2 : 1;
         plan.budgetMb = plan.emergency ? 768 : cfgBudgetMb;
@@ -176,7 +185,7 @@ private:
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
-    static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec);
+    static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickMs);
     void WaitReclaimIdle();
 
     int fd_ = -1;

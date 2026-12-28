@@ -322,7 +322,7 @@ pub struct VpmKernel {
     proc_epoch: AtomicU64,
     proc_table: Mutex<ProcTableState>,
     proc_cv: Condvar,
-    personas: Mutex<PersonaState>,
+    personas: Mutex<Option<PersonaState>>,
     audits: Mutex<AuditState>,
 }
 
@@ -335,7 +335,7 @@ pub fn kernel() -> &'static VpmKernel {
         proc_epoch: AtomicU64::new(1),
         proc_table: Mutex::new(ProcTableState::default()),
         proc_cv: Condvar::new(),
-        personas: Mutex::new(PersonaState::default()),
+        personas: Mutex::new(None),
         audits: Mutex::new(AuditState::default()),
     })
 }
@@ -499,6 +499,7 @@ pub fn ios_root() -> String {
 }
 
 pub fn reset_for_boot() {
+    *kernel().personas.lock().unwrap_or_else(|e| e.into_inner()) = None;
     static BOOT_RESET_ONCE: AtomicBool = AtomicBool::new(false);
     if !BOOT_RESET_ONCE.swap(true, Ordering::AcqRel) {
         super::posix_shm::reset_for_boot();
@@ -1142,16 +1143,25 @@ pub fn asid_of_pid(pid: u32) -> i32 {
 }
 
 pub fn persona_of_pid(pid: u32) -> u32 {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let persona = t
-        .procs
-        .get(&pid)
-        .map(|e| e.persona)
-        .unwrap_or(PERSONA_NONE);
-    if persona == PERSONA_NONE && super::sysctl::is_watchos() {
+    let persona = {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        t.procs
+            .get(&pid)
+            .map(|e| e.persona)
+            .unwrap_or(PERSONA_NONE)
+    };
+    #[cfg(unix)]
+    if persona == PERSONA_NONE {
+        if let Some(sock) = crate::mach_hub::hub_sock_path() {
+            if hub_lookup_process_name(&sock, pid).is_some() {
+                return PERSONA_MOBILE_ID;
+            }
+        }
+    }
+    if persona == PERSONA_NONE && (super::sysctl::is_watchos() || super::sysctl::tv_guest().is_some()) {
         PERSONA_SYSTEM_ID
     } else {
         persona
@@ -1209,12 +1219,71 @@ pub fn list_live_pids() -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)]
+fn hub_lookup_process_name(sock: &std::path::Path, pid: u32) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, Vec<(u32, String)>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(10),
+            Vec::new(),
+        ))
+    });
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let age = now.saturating_duration_since(guard.0);
+        if age < Duration::from_millis(500) {
+            if let Some((_, name)) = guard.1.iter().find(|(p, _)| *p == pid) {
+                return Some(name.clone());
+            }
+            // Avoid hammering hub.sock for unknown pids within 20ms.
+            if age < Duration::from_millis(20) {
+                return None;
+            }
+        }
+    }
+    let client = crate::host::HubRelayClient::new(sock.to_path_buf());
+    let entries = match client.call(&crate::host::HubRequest::ListProcesses).ok()? {
+        crate::host::HubResponse::Processes { entries } => entries,
+        _ => return None,
+    };
+    let found = entries
+        .iter()
+        .find(|(p, _)| *p == pid)
+        .map(|(_, name)| name.clone());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Instant::now(), entries);
+    found
+}
+
 pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    t.procs.get(&pid).filter(|e| !e.reaped).cloned()
+    {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = t.procs.get(&pid).filter(|e| !e.reaped).cloned() {
+            return Some(entry);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(sock) = crate::mach_hub::hub_sock_path() {
+        let name = hub_lookup_process_name(&sock, pid)?;
+        let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
+        let executable = match base {
+            "SpringBoard" => "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string(),
+            "launchd" => "/sbin/launchd".to_string(),
+            "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
+            other if other.starts_with('/') => other.to_string(),
+            other => format!("/usr/libexec/{other}"),
+        };
+        let ppid = if pid == 1 { 0 } else { 1 };
+        return Some(VpmProcEntry::new(pid, ppid, VpmCred::root(), &executable));
+    }
+    None
 }
 
 pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
@@ -1259,6 +1328,13 @@ pub fn poll_proc_watch(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(entry) = t.procs.get(&target_pid) else {
+        drop(t);
+        #[cfg(unix)]
+        if let Some(sock) = crate::mach_hub::hub_sock_path() {
+            if hub_lookup_process_name(&sock, target_pid).is_some() {
+                return None;
+            }
+        }
         *delivered_exit = true;
         return Some((NOTE_EXIT, 0));
     };
@@ -1549,6 +1625,65 @@ pub fn assumed_thread_ids(process: &Process) -> Option<(u32, u32)> {
     })
 }
 
+#[cfg(unix)]
+fn personas_ipc_path() -> Option<std::path::PathBuf> {
+    crate::mach_hub::hub_sock_path()
+        .and_then(|sock| sock.parent().map(|dir| dir.join("personas.bin")))
+}
+
+#[cfg(unix)]
+fn sync_personas_from_ipc(table: &mut PersonaState) {
+    static LAST_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if table.entries.len() >= 2 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let prev = LAST_SYNC_NS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 2_000_000_000 {
+            return;
+        }
+        LAST_SYNC_NS.store(now, Ordering::Relaxed);
+    }
+    let Some(path) = personas_ipc_path() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if bytes.len() < 4 || (bytes.len() - 4) % PERSONA_INFO_SIZE != 0 {
+        return;
+    }
+    table.next_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    table.entries.clear();
+    for chunk in bytes[4..].chunks_exact(PERSONA_INFO_SIZE) {
+        let mut rec = [0u8; PERSONA_INFO_SIZE];
+        rec.copy_from_slice(chunk);
+        table.entries.push(rec);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    LAST_SYNC_NS.store(now, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn persist_personas_to_ipc(table: &PersonaState) {
+    let Some(path) = personas_ipc_path() else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(4 + table.entries.len() * PERSONA_INFO_SIZE);
+    buf.extend_from_slice(&table.next_id.to_le_bytes());
+    for rec in &table.entries {
+        buf.extend_from_slice(rec);
+    }
+    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     // persona(operation, flags, kpersona_info *info, uid_t *id, size_t *idlen, char *path)
     let op = frame.arguments[0] as u32;
@@ -1572,7 +1707,18 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     }
     let current_persona = persona_of_pid(about_pid);
 
-    let mut table = kernel().personas.lock().unwrap_or_else(|e| e.into_inner());
+    // Identity is loaded after kernel creation. tvOS usermanagerd allocates
+    // all personas itself, including the system persona.
+    let mut state = kernel().personas.lock().unwrap_or_else(|e| e.into_inner());
+    let table = state.get_or_insert_with(|| {
+        if super::sysctl::tv_guest().is_some() {
+            PersonaState { next_id: 0, entries: Vec::new() }
+        } else {
+            PersonaState::default()
+        }
+    });
+    #[cfg(unix)]
+    sync_personas_from_ipc(table);
     // watchOS launchd spawns daemons without an explicit persona, yet system
     // daemons (containermanagerd, lsd, backboardd, pkd, bluetoothd) query the
     // caller's persona and abort on ESRCH. Mirror XNU/iDroid: expose the
@@ -1601,6 +1747,8 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
             }
             info[4..8].copy_from_slice(&id.to_le_bytes());
             table.entries.push(info);
+            #[cfg(unix)]
+            persist_personas_to_ipc(table);
             if id_ptr != 0 && copy_out_bytes(process, id_ptr, &id.to_le_bytes()).is_err() {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
@@ -1615,6 +1763,8 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
             let id = u32::from_le_bytes(id_buf);
             if let Some(pos) = table.entries.iter().position(|e| persona_id_of(e) == id) {
                 table.entries.remove(pos);
+                #[cfg(unix)]
+                persist_personas_to_ipc(table);
                 process.complete_bsd_ok(frame, 0)
             } else {
                 process.complete_bsd_errno(frame, Errno::Esrch)
@@ -2092,7 +2242,55 @@ pub fn dispatch_terminate_with_payload(
 ) -> bool {
     if !is_abort {
         let target_pid = frame.arguments[0] as u32;
+        let ns = frame.arguments[1];
+        let code = frame.arguments[2];
+        let str_ptr = frame.arguments[5];
+        let mut reason = String::new();
+        if str_ptr != 0 {
+            if let Some(read) = process.copy_in {
+                let mut buf = [0u8; 256];
+                if unsafe { read(process.host_context, str_ptr, buf.as_mut_ptr(), buf.len()) } == 0
+                {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    reason = String::from_utf8_lossy(&buf[..end]).into_owned();
+                }
+            }
+        }
         if target_pid != 0 && target_pid != process.pid {
+            let target_exe = {
+                let t = kernel()
+                    .proc_table
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                t.procs
+                    .get(&target_pid)
+                    .map(|e| e.executable.clone())
+                    .unwrap_or_default()
+            };
+            let is_boot_ui_helper = target_exe.contains("WidgetRenderer")
+                || target_exe.contains("PosterBoard")
+                || target_exe.contains("MercuryPoster")
+                || target_exe.contains("CollectionsPoster")
+                || target_exe.contains("DockFolderViewService")
+                || target_exe.contains("Spotlight");
+            let is_watchdog = code == 0x8bad_f00d || reason.contains("scene-create") || reason.contains("watchdog");
+            if is_boot_ui_helper && is_watchdog {
+                super::xpc::console_line(
+                    process,
+                    format_args!(
+                        "SimTerminateWithPayload SUPPRESSED: caller={} target={}({}) ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
+                        process.pid, target_pid, target_exe
+                    ),
+                );
+                return process.complete_bsd_ok(frame, 0);
+            }
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "SimTerminateWithPayload: caller={} target={}({}) ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
+                    process.pid, target_pid, target_exe
+                ),
+            );
             notify_c_kill(target_pid, 9);
             mark_process_exited(target_pid, 9); // SIGKILL
             return process.complete_bsd_ok(frame, 0);
@@ -3166,11 +3364,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .join("System/Library/MediaCapture/ISP.mediacapture")
         .is_file();
     CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
+    let tv_launcher = super::sysctl::tv_guest().map(|guest| guest.launcher());
+    let stamp_path = xpc_dir.join(if tv_launcher.is_some() {
+        ".launchd.compiled_only_tv1"
+    } else {
+        ".launchd.compiled_only_v80"
+    });
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
-    let native_profile = crate::services::profile::enabled_profile_summary();
+    let mut native_profile = crate::services::profile::enabled_profile_summary();
+    if super::sysctl::is_watchos() {
+        // Re-prune existing Watch instances from launchd.plist.orig.
+        native_profile.push_str(";watch_nfc=off");
+    }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -3461,30 +3668,19 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.donotdisturbd",
         "com.apple.chronod",
     ];
+    // Keep only guaranteed zero-delay SpringBoard/backboardd boot dependencies
+    // in RunAtLoad so launchd does not flood t=0..5s with 29 concurrent spawns
+    // (on-demand daemons like chronod, PosterBoard, kbd, securityd, tccd, and
+    // profiled remain in launchd.plist and spawn lazily when first contacted).
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
-        "com.apple.cfprefsd.xpc.daemon",
-        "com.apple.cfprefsd.xpc.agent",
-        "com.apple.containermanagerd.system",
-        "com.apple.managedconfiguration.profiled",
-        "com.apple.nehelper",
         "com.apple.lsd",
         "com.apple.iconservices.iconservicesagent",
-        "com.apple.pluginkit.pkd",
-        "com.apple.PosterBoard",
         "com.apple.distnoted.xpc.daemon",
-        "com.apple.powerd",
-        "com.apple.configd",
         "com.apple.mobilegestalt.xpc",
         "com.apple.localizationswitcherd",
         "com.apple.systemstatusd",
-        "com.apple.mobileactivationd",
-        "com.apple.tccd",
-        "com.apple.securityd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
-        "com.apple.TextInput.kbd",
-        "com.apple.donotdisturbd",
-        "com.apple.chronod",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3548,6 +3744,9 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     "com.apple.healthlited",
                     "com.apple.locationd",
                     "com.apple.passd",
+                    // With nfcd and passd absent, the Watch wallet companion repeatedly
+                    // traps and restarts when Carousel handles the side button.
+                    "com.apple.nanopassd",
                     "com.apple.CommCenterGizmo",
                 ];
                 let bt_missing_firmware = label == "com.apple.bluetoothd"
@@ -3637,6 +3836,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     };
                     let defer = section != "XPCServices"
                         && !remove
+                        && tv_launcher != Some(label)
                         && !EAGER_CORE_BOOT_LABELS.contains(&label);
                     (remove, defer)
                 }
@@ -3657,6 +3857,17 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     .is_some_and(|l| FORCE_RUN_AT_LOAD_LABELS.contains(&l))
                 {
                     job.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
+                }
+                if job
+                    .get("Label")
+                    .and_then(plist::Value::as_string)
+                    .is_some_and(|l| matches!(l, "com.apple.SpringBoard" | "com.apple.Carousel"))
+                {
+                    // Ensure launchd unconditionally respawns the system shell after
+                    // backboardd restarts (e.g. iPhone Duo outer <-> inner display switch)
+                    // instead of leaving the screen stuck on the spinner.
+                    job.insert("KeepAlive".to_string(), plist::Value::Boolean(true));
+                    job.insert("ThrottleInterval".to_string(), plist::Value::Integer(1.into()));
                 }
                 if job.get("Label").and_then(plist::Value::as_string) == Some("com.apple.configd")
                     && !allowed.contains("/System/Library/SystemConfiguration/IPMonitor.bundle/IPMonitor")
@@ -3786,7 +3997,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             for key in keys {
                 let kept_cc = KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS
                     .iter()
-                    .any(|pat| key.contains(pat));
+                    .any(|pat| key.contains(pat) && (widgets_enabled || *pat != "WeatherWidget.appex"));
                 if !kept_cc
                     && PRUNED_BOOT_APPEX_SUBSTRINGS
                         .iter()
@@ -3834,10 +4045,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
             targets_arr.len(),
             new_cache_len,
-            u8::from(pkd_daemon_ready)
+            u8::from(pkd_daemon_ready),
+            u8::from(wallpaper_enabled),
+            u8::from(widgets_enabled),
+            u8::from(camera_enabled),
+            native_profile
         );
         let _ = std::fs::write(&stamp_path, stamp_final);
     }

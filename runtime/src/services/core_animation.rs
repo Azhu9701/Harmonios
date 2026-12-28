@@ -74,6 +74,7 @@ impl CoreAnimationRenderService {
             return None;
         }
         let reply = reply.get_mut(..DISPLAY_INFO_REPLY_SIZE)?;
+        reply.fill(0);
         Self::put(reply, 0, 0x8000_0000 | reply_bits);
         Self::put(reply, 4, DISPLAY_INFO_REPLY_SIZE as u32);
         Self::put(reply, 24, 6);
@@ -213,18 +214,15 @@ impl SystemService for CoreAnimationRenderService {
             return Some(MachServiceResult::Accepted);
         }
 
-        reply_buf.fill(0);
         let bits = Self::word(request, 0)?;
         let reply_bits = match (bits >> 8) & 0xff {
             18 | 21 => 18 << 8, // MOVE_SEND_ONCE or MAKE_SEND_ONCE delivers PORT_SEND_ONCE
             _ => 17 << 8,
         };
-        Self::put(reply_buf, 0, reply_bits);
-        Self::put(reply_buf, 12, reply_port);
-        Self::put(reply_buf, 20, id.wrapping_add(100));
 
         let status = if id == CAS_REGISTER_CLIENT {
             if reply_buf.len() >= CAS_REGISTER_CLIENT_REPLY_SIZE {
+                reply_buf[..CAS_REGISTER_CLIENT_REPLY_SIZE].fill(0);
                 let server_port = self.port.load(Ordering::Acquire);
                 let aux_port = process.ports.construct(0x10).unwrap_or(server_port);
                 if server_port != 0 {
@@ -261,7 +259,12 @@ impl SystemService for CoreAnimationRenderService {
                 return Some(MachServiceResult::Reply(CAS_REGISTER_CLIENT_REPLY_SIZE));
             }
             KernReturn::Failure.code() as i32
-        } else if id == CAS_GET_DISPLAYS {
+        } else if id == CAS_GET_DISPLAYS
+            || (id == CAS_GET_DISPLAY_INFO
+                && bits & 0x8000_0000 == 0
+                && request.len() == 36
+                && Self::word(request, 32) == Some(0))
+        {
             if bits & 0x8000_0000 == 0 && request.len() == 36 {
                 if Self::word(request, 32)? == 0 {
                     // QuartzCore decodes a CF property list after receiving the
@@ -271,8 +274,11 @@ impl SystemService for CoreAnimationRenderService {
                     } else {
                         EMPTY_DISPLAY_LIST
                     };
+                    reply_buf[..CAS_DISPLAY_REPLY_SIZE].fill(0);
                     Self::put(reply_buf, 0, 0x8000_0000 | reply_bits);
                     Self::put(reply_buf, 4, CAS_DISPLAY_REPLY_SIZE as u32);
+                    Self::put(reply_buf, 12, reply_port);
+                    Self::put(reply_buf, 20, id.wrapping_add(100));
                     Self::put(reply_buf, 24, 1);
                     reply_buf[36] = 1; // deallocate
                     reply_buf[37] = 1; // MACH_MSG_VIRTUAL_COPY
@@ -289,7 +295,7 @@ impl SystemService for CoreAnimationRenderService {
             } else {
                 MigReturn::BadArguments.as_i32()
             }
-        } else if id == CAS_GET_DISPLAY_INFO {
+        } else if id == CAS_GET_DISPLAY_INFO || id == CAS_GET_DISPLAY_INFO + 1 {
             if bits & 0x8000_0000 != 0 || request.len() != 36 {
                 MigReturn::BadArguments.as_i32()
             } else {
@@ -298,6 +304,8 @@ impl SystemService for CoreAnimationRenderService {
                     if let Some((length, mode, rates)) =
                         Self::display_info(reply_buf, process, reply_bits)
                     {
+                        Self::put(reply_buf, 12, reply_port);
+                        Self::put(reply_buf, 20, id.wrapping_add(100));
                         self.display_info_replies.fetch_add(1, Ordering::AcqRel);
                         crate::darwin::xpc::console_line(process, format_args!(
                             "CoreAnimation DisplayInfo id={display_id} {}x{} scale={} hz={} size={length}",
@@ -321,6 +329,9 @@ impl SystemService for CoreAnimationRenderService {
                 }
                 KernReturn::Failure.code() as i32
             }
+        } else if id == CAS_GET_DISPLAY_INFO + 2 {
+            // Standalone QuartzCore probe (id=0x9d2a) expects KERN_SUCCESS.
+            0
         } else {
             MigReturn::BadId.as_i32()
         };
@@ -340,9 +351,64 @@ impl SystemService for CoreAnimationRenderService {
                 }
             }
         }
+        reply_buf[..36].fill(0);
+        Self::put(reply_buf, 0, reply_bits);
         Self::put(reply_buf, 4, 36);
+        Self::put(reply_buf, 12, reply_port);
+        Self::put(reply_buf, 20, id.wrapping_add(100));
         reply_buf[24..32].copy_from_slice(&NDR);
         Self::put(reply_buf, 32, status as u32);
         Some(MachServiceResult::Reply(36))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_cas_request(id: u32, word32: u32) -> [u8; 36] {
+        let mut req = [0u8; 36];
+        req[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        req[4..8].copy_from_slice(&36u32.to_le_bytes());
+        req[20..24].copy_from_slice(&id.to_le_bytes());
+        req[32..36].copy_from_slice(&word32.to_le_bytes());
+        req
+    }
+
+    #[test]
+    fn cas_get_display_info_handles_zero_main_plus1_and_plus2() {
+        let svc = CoreAnimationRenderService::default();
+        let mut process = Process::new(1, 0, 1);
+        process.display_width = 1260;
+        process.display_height = 2720;
+        process.display_scale = 3.25;
+        process.display_refresh_hz = 120;
+        let mut reply = [0u8; 256];
+
+        // CAS_GET_DISPLAY_INFO with id=0 returns the display list OOL.
+        let req_list = build_cas_request(CAS_GET_DISPLAY_INFO, 0);
+        match svc.handle_mach(&req_list, 0x1103, &process, &mut reply) {
+            Some(MachServiceResult::ReplyWithOutOfLine(len, _)) => {
+                assert_eq!(len, CAS_DISPLAY_REPLY_SIZE);
+            }
+            other => panic!("unexpected result for display list: {other:?}"),
+        }
+
+        // CAS_GET_DISPLAY_INFO and +1 with MAIN_DISPLAY_ID return display_info OOL.
+        for msg_id in [CAS_GET_DISPLAY_INFO, CAS_GET_DISPLAY_INFO + 1] {
+            let req_info = build_cas_request(msg_id, MAIN_DISPLAY_ID);
+            match svc.handle_mach(&req_info, 0x1103, &process, &mut reply) {
+                Some(MachServiceResult::ReplyWithOutOfLine(len, _)) => assert!(len > 36),
+                other => panic!("unexpected result for 0x{msg_id:x}: {other:?}"),
+            }
+        }
+
+        // CAS_GET_DISPLAY_INFO + 2 returns KERN_SUCCESS (0).
+        let req_probe = build_cas_request(CAS_GET_DISPLAY_INFO + 2, 0);
+        assert_eq!(
+            svc.handle_mach(&req_probe, 0x1103, &process, &mut reply),
+            Some(MachServiceResult::Reply(36))
+        );
+        assert_eq!(u32::from_le_bytes(reply[32..36].try_into().unwrap()), 0);
     }
 }
